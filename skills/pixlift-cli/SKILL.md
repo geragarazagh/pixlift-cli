@@ -38,7 +38,7 @@ The first capture asks for Screen Recording (macOS's own question), the first re
 - `pixlift-cli clipboard screenshots|recordings on|off`: whether captures are copied. `off` is refused while saving is `none`.
 - `pixlift-cli login [on|off]`: Open at Login. If macOS asks for approval, the user turns Pixlift on in System Settings > General > Login Items & Extensions.
 - `pixlift-cli start` / `stop`: start in the background / quit (a running recording is finished and saved first).
-- `pixlift-cli update`: check for an update now; a found one installs and Pixlift restarts by itself (after a running recording). It also checks daily on its own.
+- `pixlift-cli update`: check for an update now; a found one installs and Pixlift restarts by itself. While a recording runs, it says the update is downloaded and returns at once; the install waits for the recording to end. It also checks daily on its own.
 - `pixlift-cli ocr FILE...`: text (or a QR payload) from image files. Needs no permission.
 - `pixlift-cli screenshot [-o FILE] [--display N]`: a full-screen PNG; prints its path. Needs Screen Recording for the terminal.
 - `pixlift-cli color X Y`: the sRGB `#RRGGBB` of a screen point. Needs Screen Recording for the terminal.

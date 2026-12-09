@@ -386,13 +386,17 @@ private func pixAction(_ word: String) -> Action? {
 }
 
 // The running app owns its updater (one Sparkle per app, and the install replaces the bundle it runs from), so the
-// check is asked of it; its replies are printed as they come. An installed update restarts Pixlift by itself.
+// check is asked of it; its replies are printed as they come. An installed update restarts Pixlift by itself. While a
+// recording runs the app keeps the downloaded update until the recording stops and says so («waiting»); the command
+// then ends at once instead of holding a terminal for the length of the recording.
 @MainActor private func runUpdate() -> Never {
     guard pixRunning() else { pixFail("Pixlift is not running; start it first: \(pixliftCliName) start") }
     let before = pixAppBundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
     let center = DistributedNotificationCenter.default()
     var finished = false, heard = false, failed = false, installing: String?
+    let request = ["id": UUID().uuidString]
     let token = center.addObserver(forName: pixUpdateReply, object: nil, queue: .main) { n in
+        guard n.userInfo?["id"] as? String == request["id"] else { return }   // another command's replies
         let text = n.userInfo?["message"] as? String ?? ""
         let state = n.userInfo?["state"] as? String ?? ""
         MainActor.assumeIsolated {
@@ -404,8 +408,8 @@ private func pixAction(_ word: String) -> Action? {
         }
     }
     // Sent again every second until the first reply: an app just started may not listen yet (HoldQ CLI, measured
-    // 2026-12-09: a request right after `start` was lost). The id makes the repeats one request for the app.
-    let request = ["id": UUID().uuidString]
+    // 2026-12-09: a request right after `start` was lost). The id makes the repeats one request for the app, and the app
+    // answers only a request that carries one.
     var sent = Date.distantPast
     let answered = pixWait(180) {
         if !heard && Date().timeIntervalSince(sent) >= 1 {
@@ -418,13 +422,13 @@ private func pixAction(_ word: String) -> Action? {
     guard answered else { pixFail("No answer from Pixlift in 3 minutes.") }
     if failed { exit(1) }
     guard let installing else { exit(0) }
-    // The bundle on disk carries the new version and a new process runs from it (after a running recording ends).
+    // The bundle on disk carries the new version and a new process runs from it.
     let plist = pixAppBundle.bundleURL.appendingPathComponent("Contents/Info.plist")
     let updated = pixWait(120) {
         let v = (NSDictionary(contentsOf: plist)?["CFBundleShortVersionString"] as? String) ?? before
         return v != before && pixRunning()
     }
-    guard updated else { pixFail("The update to \(installing) did not finish in 2 minutes (a recording may be running: it installs when it stops).") }
+    guard updated else { pixFail("The update to \(installing) did not finish in 2 minutes.") }
     print("Updated to \(installing); running.")
     exit(0)
 }

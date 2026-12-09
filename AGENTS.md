@@ -13,7 +13,7 @@ Pixlift with no window: screenshots, screen recording, OCR and colour from the s
 - `record.swift` — ScreenCaptureKit H.264 recorder + system audio & mic mixed into one AAC track; written as a QuickTime movie with a fragment every 10 s and remuxed (passthrough) to MP4 when finished (`MovieFile`), so a crash loses at most the last 10 s: the next launch delivers the leftover movie (`App.recoverRecordings`).
 - `ocr.swift` — Vision text recognition + QR fallback.
 - `control.swift` — local Unix socket `~/Library/Application Support/Pixlift/control.sock` (`state`, `toggle`, `start`, `stop`) and the `com.geragaraza.pixlift.recordingStateChanged` broadcast.
-- `updates.swift` — Sparkle 2.10.1 with a user driver that shows nothing; installs at once through `updater(_:willInstallUpdateOnQuit:immediateInstallationBlock:)`, but after a running recording ends; `pixlift-cli update` asks the running app over a distributed notification and prints its replies.
+- `updates.swift` — Sparkle 2.10.1 with a user driver that shows nothing; installs at once through `updater(_:willInstallUpdateOnQuit:immediateInstallationBlock:)`; `pixlift-cli update` asks the running app over a distributed notification (with an id; requests without one are ignored, replies carry it) and prints its replies. Every install, daily or asked, waits for a running recording to end (an install quits the app); the asked one replies «waiting» and the command returns.
 
 ## Build & Test
 

@@ -9,7 +9,7 @@ cd "${0:A:h}"
 # The version changes per release, not per build. VERSION and FEED override the two for the local silent-update test only.
 # The bundle id is the windowed Pixlift's on purpose: its settings and Screen Recording grant carry over, and the cask
 # keeps the two from being installed together (conflicts_with).
-name=Pixlift version=${VERSION:-0.1} min=13.0
+name=Pixlift version=${VERSION:-0.2} min=13.0
 id=com.geragaraza.${(L)name} app=$name.app
 feed=${FEED:-https://github.com/geragarazagh/pixlift-cli/releases/latest/download/appcast.xml}
 xc=${XCODE_CONTENTS:-/Applications/Xcode.app/Contents}

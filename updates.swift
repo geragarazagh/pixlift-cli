@@ -6,6 +6,9 @@
 //   Info.plist (never written to the settings, which the windowed Pixlift shares through the same bundle id), so Sparkle
 //   downloads a found update in the background and offers it through updater(_:willInstallUpdateOnQuit:...), where it
 //   is installed at once rather than at a quit that a background app never sees (after the recording, if one runs).
+// - An install quits the app, which ends a running recording, so every install waits for the recording to stop: the daily
+//   one (willInstallUpdateOnQuit) and the one `pixlift-cli update` asks for (showReadyToInstallAndRelaunch), whose command
+//   is told so and returns at once rather than waiting out a recording of an hour.
 // - The user driver is Sparkle's interface, implemented here as no interface: every question is answered «install»,
 //   every notice is dropped, except that a check asked by `pixlift-cli update` sends its steps back to the command.
 // - The feed and the disk image are signed with an EdDSA key (SUPublicEDKey), and Sparkle checks that the new app
@@ -39,7 +42,7 @@ extension URLSessionConfiguration {
         updater = SPUUpdater(hostBundle: .main, applicationBundle: .main, userDriver: self, delegate: self)
         do { try updater.start() } catch { FileHandle.standardError.write(Data("Pixlift: updates off: \(error)\n".utf8)) }
         DistributedNotificationCenter.default().addObserver(forName: pixUpdateRequest, object: nil, queue: .main) { [weak self] n in
-            let id = n.userInfo?["id"] as? String
+            guard let id = n.userInfo?["id"] as? String, !id.isEmpty else { return }   // an anonymous request is not answered
             MainActor.assumeIsolated { self?.checkAsked(id) }
         }
     }
@@ -54,23 +57,29 @@ extension URLSessionConfiguration {
         if (try? fm.contentsOfDirectory(atPath: mine.path))?.isEmpty == true { try? fm.removeItem(at: mine) }
     }
 
-    // pixlift-cli repeats its request until it hears a reply; the repeats carry the same id and are one request.
+    // pixlift-cli repeats its request until it hears a reply; the repeats carry the same id and are one request. Every
+    // reply carries the id of the request it answers, so a command hears only its own (two at once, or a stray poster).
     private var lastRequest: String?
+    private var askedID: String?
 
-    private func checkAsked(_ id: String?) {
-        guard id == nil || id != lastRequest else { return }
+    private func checkAsked(_ id: String) {
+        guard id != lastRequest else { return }
         lastRequest = id
         asked = true
+        askedID = id
         guard updater != nil else { return reply("Updates are off (Sparkle did not start).", "error") }
+        if waitingInstall != nil || waitingReady != nil {
+            return reply("Pixlift \(found ?? "update") is downloaded; it installs when the recording ends.", "waiting", version: found)
+        }
         guard updater.canCheckForUpdates else { return reply("An update is already being checked or installed; try again in a minute.", "error") }
         updater.checkForUpdates()
     }
 
-    // state: progress (more follows), current, installing, error.
+    // state: progress (more follows), current, waiting (installs when the recording ends), installing, error.
     private func reply(_ message: String, _ state: String, version: String? = nil) {
-        guard asked else { return }
+        guard asked, let id = askedID else { return }
         if state != "progress" && state != "installing" { asked = false }
-        var info: [String: String] = ["message": message, "state": state]
+        var info: [String: String] = ["message": message, "state": state, "id": id]
         if let version { info["version"] = version }
         DistributedNotificationCenter.default().postNotificationName(pixUpdateReply, object: nil, userInfo: info, deliverImmediately: true)
     }
@@ -81,20 +90,32 @@ extension URLSessionConfiguration {
     // unless a recording runs: the install quits the app, and a daily check must not end someone's recording. Then it
     // waits for the recording to stop (recordingStopped, called by App).
     var recording: () -> Bool = { false }
-    private var waitingInstall: (() -> Void)?
+    private var waitingInstall: (() -> Void)?                          // the daily check's install
+    private var waitingReady: CheckedContinuation<Void, Never>?        // the install pixlift-cli update asked for
 
     nonisolated func updater(_ updater: SPUUpdater, willInstallUpdateOnQuit item: SUAppcastItem,
                              immediateInstallationBlock immediateInstallHandler: @escaping () -> Void) -> Bool {
         MainActor.assumeIsolated {
+            found = item.displayVersionString
             if recording() { waitingInstall = immediateInstallHandler } else { immediateInstallHandler() }
         }
         return true
     }
 
     func recordingStopped() {
-        guard let install = waitingInstall else { return }
-        waitingInstall = nil
-        install()
+        if let ready = waitingReady { waitingReady = nil; ready.resume() }
+        if let install = waitingInstall { waitingInstall = nil; install() }
+    }
+
+    // A user-initiated install (pixlift-cli update) comes here, not to willInstallUpdateOnQuit, and Sparkle installs
+    // the moment this returns: so while a recording runs it returns only when the recording stops.
+    private func readyToInstall() async {
+        let version = found ?? "update"
+        guard recording() else {
+            return reply("Installing Pixlift \(version); it restarts by itself.", "installing", version: found ?? "new")
+        }
+        reply("Pixlift \(version) is downloaded; it installs when the recording ends.", "waiting", version: found)
+        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in waitingReady = c }
     }
 
     // MARK: SPUUserDriver: no interface
@@ -138,7 +159,7 @@ extension URLSessionConfiguration {
     nonisolated func showExtractionReceivedProgress(_ progress: Double) {}
 
     nonisolated func showReadyToInstallAndRelaunch() async -> SPUUserUpdateChoice {
-        await MainActor.run { reply("Installing Pixlift \(found ?? "update"); it restarts by itself.", "installing", version: found ?? "new") }
+        await readyToInstall()
         return .install
     }
 
