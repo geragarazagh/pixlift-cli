@@ -1,0 +1,6 @@
+.DS_Store
+Pixlift.app
+vendor/Sparkle.framework
+*.dmg
+.release
+appcast.xml

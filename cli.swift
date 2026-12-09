@@ -1,0 +1,458 @@
+// The command line of Pixlift's CLI edition, the only way to set it: there is no window. Run as pixlift-cli (a symlink
+// to Pixlift.app/Contents/MacOS/Pixlift) or as Pixlift with a command:
+//
+//   pixlift-cli ocr FILE...                       extracts text (or QR code) from image files to stdout
+//   pixlift-cli screenshot [-o FILE] [--display N] captures a full-screen PNG (default display 1)
+//   pixlift-cli color X Y                         prints the sRGB #RRGGBB hex of the screen pixel at point (X, Y)
+//   pixlift-cli status [--json]                   prints version, running state, destinations and permission status
+//   pixlift-cli keys [--json]                     each action's hot key (the window's key rows)
+//   pixlift-cli key ACTION SHORTCUT               sets one (the window's key button)
+//   pixlift-cli save KIND desktop|none|FOLDER     where screenshots / recordings are saved (the window's «Save to»)
+//   pixlift-cli clipboard KIND on|off             whether they are copied (the window's «Clipboard»)
+//   pixlift-cli login [on|off]                    Open at Login (the window's switch)
+//   pixlift-cli start | stop                      start it in the background / quit it (the window's Quit)
+//   pixlift-cli update                            check for an update now and install it silently (Check for Updates…)
+//   pixlift-cli --file FILE...                    backwards-compatible alias for `ocr`
+//   pixlift-cli --version | --help
+//
+// ocr, screenshot, color, status and --file answer the same as the windowed Pixlift's pixlift-cli
+// (github.com/geragarazagh/pixlift). The app itself is started with no command (double-click, `open`, the login agent)
+// and just runs in the background.
+// Every CLI command checks answersForItself() so another app cannot hijack Pixlift's TCC permissions via LaunchServices.
+
+import AppKit
+import AVFoundation
+import Carbon.HIToolbox
+import ServiceManagement
+
+private let pixliftCliName = "pixlift-cli"
+
+private let pixAppBundle: Bundle = {
+    // executableURL, not argv[0]: run by name from PATH (the Homebrew symlink) argv[0] is the bare name, and the bundle
+    // three levels above it is the current folder's, not the app's (measured 2026-11-23: version 0, settings unread).
+    let real = (Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])).resolvingSymlinksInPath()
+    let appURL = real.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    return Bundle(url: appURL) ?? .main
+}()
+
+// Run from inside the bundle the process is the app itself: a suite named after its own id is refused (nil, and a
+// console line «will not work» on every run), and .standard is that domain already. Through a symlink Bundle.main has
+// no id, so the suite is what reaches the app's settings.
+private var pixDefaults: UserDefaults {
+    guard let id = pixAppBundle.bundleIdentifier, id != Bundle.main.bundleIdentifier else { return .standard }
+    return UserDefaults(suiteName: id) ?? .standard
+}
+
+private func pixFail(_ s: String) -> Never {
+    FileHandle.standardError.write(Data((s + "\n").utf8))
+    exit(1)
+}
+
+private func pixJSON(_ obj: Any) -> Never {
+    guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]),
+          let text = String(data: data, encoding: .utf8) else { pixFail("Could not encode JSON.") }
+    print(text)
+    exit(0)
+}
+
+private var pixID: String { pixAppBundle.bundleIdentifier ?? "com.geragaraza.pixlift" }
+
+private func pixOthers() -> [NSRunningApplication] {
+    NSRunningApplication.runningApplications(withBundleIdentifier: pixID).filter { $0.processIdentifier != getpid() }
+}
+
+private func pixRunning() -> Bool { !pixOthers().isEmpty }
+
+// `open -g`: started by LaunchServices like a double-click, so it is a normal app process, not a child of this one.
+private func pixOpen() {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+    p.arguments = ["-g", pixAppBundle.bundlePath, "--args", "--background"]
+    try? p.run()
+    p.waitUntilExit()
+}
+
+// Open at Login is a launchd agent (Contents/Library/LaunchAgents in the bundle) that passes --login. The agent's copy
+// only starts the app through `open` and exits, because launchd kills what it started when the agent is unregistered,
+// and `login off` would take the running app down with it (the windowed Pixlift's way).
+func startInBackgroundIfAtLogin() {
+    guard CommandLine.arguments.contains("--login") else { return }
+    if !pixRunning() { pixOpen() }
+    exit(0)
+}
+
+// Runs the main run loop until `done` or the time is up; true when done.
+@MainActor private func pixWait(_ seconds: Double, _ done: () -> Bool) -> Bool {
+    let end = Date().addingTimeInterval(seconds)
+    while Date() < end {
+        if done() { return true }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+    }
+    return done()
+}
+
+private var pixLogin: SMAppService { SMAppService.agent(plistName: "\(pixID).login.plist") }
+
+
+private func runOCRFiles(_ paths: [String]) -> Never {
+    guard !paths.isEmpty else { pixFail("No file given.") }
+    let sem = DispatchSemaphore(value: 0)
+    var failed = false
+    Task.detached {
+        for (i, path) in paths.enumerated() {
+            guard let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
+                  let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+                FileHandle.standardError.write(Data("unreadable: \(path)\n".utf8))
+                failed = true
+                continue
+            }
+            if paths.count > 1 { print((i > 0 ? "\n" : "") + "==> \(path) <==") }
+            do { print(try await textFor(img)) } catch {
+                FileHandle.standardError.write(Data("error (\(path)): \(error)\n".utf8))
+                failed = true
+            }
+        }
+        sem.signal()
+    }
+    sem.wait()
+    exit(failed ? 1 : 0)
+}
+
+private func runScreenshot(_ args: [String], usage: String) -> Never {
+    var outPath: String? = nil, display = 1
+    var i = 0
+    while i < args.count {
+        switch args[i] {
+        case "-o", "--output":
+            guard i + 1 < args.count else { pixFail(usage) }
+            outPath = args[i + 1]; i += 2
+        case "--display", "-D":
+            guard i + 1 < args.count, let d = Int(args[i + 1]), d >= 1 else { pixFail(usage) }
+            display = d; i += 2
+        default: pixFail(usage)
+        }
+    }
+    guard CGPreflightScreenCaptureAccess() else {
+        pixFail("No Screen Recording permission for the terminal running \(pixliftCliName).")
+    }
+    let dest: URL
+    if let outPath {
+        dest = URL(fileURLWithPath: outPath)
+        if FileManager.default.fileExists(atPath: dest.path) { pixFail("File already exists: \(dest.path)") }
+    } else {
+        let d = Destinations(pixDefaults).get(.shot)
+        let folder = (d.place == .folder ? d.folder.map { URL(fileURLWithPath: $0) } : nil) ?? desktop
+        dest = freeName(in: folder, for: Date(), ext: "png")
+    }
+    let temp = FileManager.default.temporaryDirectory.appendingPathComponent("pixlift-cli-\(UUID().uuidString).png")
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+    p.arguments = ["-x", "-D", String(display), temp.path]
+    do { try p.run(); p.waitUntilExit() } catch { pixFail("screencapture failed: \(error)") }
+    guard p.terminationStatus == 0, FileManager.default.fileExists(atPath: temp.path) else {
+        try? FileManager.default.removeItem(at: temp)
+        pixFail("Screenshot failed (check display number and Screen Recording permission).")
+    }
+    do {
+        try FileManager.default.moveItem(at: temp, to: dest)
+    } catch {
+        try? FileManager.default.removeItem(at: temp)
+        pixFail("Could not save screenshot to \(dest.path): \(error.localizedDescription)")
+    }
+    print(dest.path)
+    exit(0)
+}
+
+@MainActor private func runColor(_ args: [String], usage: String) -> Never {
+    guard args.count == 2, let x = Double(args[0]), let y = Double(args[1]) else { pixFail(usage) }
+    guard CGPreflightScreenCaptureAccess() else {
+        pixFail("No Screen Recording permission for the terminal running \(pixliftCliName).")
+    }
+    let temp = FileManager.default.temporaryDirectory.appendingPathComponent("pixlift-color-\(UUID().uuidString).png")
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+    p.arguments = ["-x", "-R", "\(Int(x)),\(Int(y)),1,1", temp.path]
+    do { try p.run(); p.waitUntilExit() } catch { pixFail("screencapture failed: \(error)") }
+    // Read, then removed at once: every way out below is exit(), which skips a defer (a defer here left one PNG of the
+    // screen in TMPDIR per call, 2026-11-23).
+    let data = try? Data(contentsOf: temp)
+    try? FileManager.default.removeItem(at: temp)
+    guard p.terminationStatus == 0,
+          let data,
+          let rep = NSBitmapImageRep(data: data),
+          let color = rep.colorAt(x: rep.pixelsWide / 2, y: rep.pixelsHigh / 2),
+          let hex = App.hex(color) else {
+        pixFail("Could not read pixel at (\(Int(x)), \(Int(y))).")
+    }
+    print(hex)
+    exit(0)
+}
+
+@MainActor private func runStatus(_ args: [String], usage: String) -> Never {
+    let json = args == ["--json"]
+    guard args.isEmpty || json else { pixFail(usage) }
+    let version = pixAppBundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+    let running = pixRunning()
+    let d = Destinations(pixDefaults)
+    let shot = d.get(.shot), video = d.get(.video)
+    let screenAccess = CGPreflightScreenCaptureAccess()
+    let micStatus = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+    func destDict(_ x: Destination) -> [String: Any] {
+        var r: [String: Any] = ["saveTo": x.place.rawValue, "clipboard": x.clipboard]
+        if let f = x.folder { r["folder"] = f }
+        return r
+    }
+    if json {
+        pixJSON([
+            "version": version,
+            "running": running,
+            "screenAccess": screenAccess,
+            "microphoneAccess": micStatus,
+            "screenshots": destDict(shot),
+            "recordings": destDict(video),
+        ])
+    }
+    print("version: \(version)")
+    print("running: \(running ? "yes" : "no")")
+    print("screenshots: saveTo=\(shot.place.rawValue) clipboard=\(shot.clipboard ? "yes" : "no")\(shot.folder.map { " folder=\($0)" } ?? "")")
+    print("recordings: saveTo=\(video.place.rawValue) clipboard=\(video.clipboard ? "yes" : "no")\(video.folder.map { " folder=\($0)" } ?? "")")
+    exit(0)
+}
+
+// MARK: what the window set
+
+/// The kind as the status lines name it.
+private func pixKind(_ word: String, usage: String) -> Kind {
+    switch word {
+    case "screenshots", "screenshot", "shot": return .shot
+    case "recordings", "recording", "video": return .video
+    default: pixFail(usage)
+    }
+}
+
+private func destLine(_ k: Kind, _ x: Destination) -> String {
+    "\(k == .shot ? "screenshots" : "recordings"): saveTo=\(x.place.rawValue) clipboard=\(x.clipboard ? "yes" : "no")\(x.folder.map { " folder=\($0)" } ?? "")"
+}
+
+/// «Save to»: the Desktop, None, or a folder (the window's Other Location…; the Desktop picked there is the Desktop).
+/// The folder picked before is kept while the Desktop or None is chosen, as the window's pop-up kept it.
+private func runSave(_ args: [String], usage: String) -> Never {
+    guard args.count == 2 else { pixFail(usage) }
+    let k = pixKind(args[0], usage: usage)
+    let settings = Destinations(pixDefaults)
+    var v = settings.get(k)
+    switch args[1] {
+    case "desktop": v.place = .desktop
+    case "none":
+        guard v.clipboard else { pixFail("Save to None needs Clipboard on, or the capture would go nowhere: \(pixliftCliName) clipboard \(args[0]) on") }
+        v.place = .notSaved
+    default:
+        let path = URL(fileURLWithPath: (args[1] as NSString).expandingTildeInPath).standardizedFileURL.resolvingSymlinksInPath().path
+        guard isFolder(path) else { pixFail("Not a folder: \(path)") }
+        guard FileManager.default.isWritableFile(atPath: path) else { pixFail("Can’t write to “\(path)”.") }
+        if path == desktop.standardizedFileURL.resolvingSymlinksInPath().path { v.place = .desktop } else { v.place = .folder; v.folder = path }
+    }
+    guard settings.set(k, v) else { pixFail(usage) }
+    print(destLine(k, settings.get(k)))
+    exit(0)
+}
+
+/// «Clipboard» on or off; off is refused while «Save to» is None.
+private func runClipboard(_ args: [String], usage: String) -> Never {
+    guard args.count == 2, let on = ["on": true, "off": false][args[1]] else { pixFail(usage) }
+    let k = pixKind(args[0], usage: usage)
+    let settings = Destinations(pixDefaults)
+    var v = settings.get(k)
+    v.clipboard = on
+    guard settings.set(k, v) else { pixFail("Clipboard can’t go off while Save to is None, or the capture would go nowhere: \(pixliftCliName) save \(args[0]) desktop") }
+    print(destLine(k, settings.get(k)))
+    exit(0)
+}
+
+private func pixAction(_ word: String) -> Action? {
+    Action.allCases.first { $0.id == word } ?? (word == "color" ? .colour : nil)
+}
+
+/// Each action's key and its state, as the window's rows showed them.
+@MainActor private func runKeys(_ args: [String], usage: String) -> Never {
+    let json = args == ["--json"]
+    guard args.isEmpty || json else { pixFail(usage) }
+    var out: [String: Any] = [:]
+    for a in Action.allCases {
+        let s = storedShortcut(a, pixDefaults)
+        let held = heldBySibling(s)
+        let state = held.map { String(format: L("Used by %@"), $0) } ?? (registrable(s) ? "" : L("This shortcut can’t be used"))
+        if json {
+            var r: [String: Any] = ["shortcut": title(s), "keyCode": s.key, "modifiers": s.mods, "label": a.label]
+            if !state.isEmpty { r["state"] = state }
+            out[a.id] = r
+        } else {
+            print("\(a.id): \(title(s))\(state.isEmpty ? "" : " (\(state))")  \(a.label)")
+        }
+    }
+    if json { pixJSON(out) }
+    exit(0)
+}
+
+/// Sets one action's key with the checks the window made on a recorded key, stores it, and has the running app
+/// register its keys again.
+@MainActor private func runKey(_ args: [String], usage: String) -> Never {
+    guard args.count == 2 else { pixFail(usage) }
+    guard let a = pixAction(args[0]) else { pixFail("Unknown action “\(args[0])”: \(Action.allCases.map(\.id).joined(separator: ", ")).") }
+    guard let new = parseShortcut(args[1]) else { pixFail("Unknown shortcut “\(args[1])”: write it as ⌥⌘7 or opt+cmd+7.") }
+    // A plain letter or Shift + letter would stop typing that letter everywhere. F-keys type nothing.
+    if new.mods & (cmdKey | optionKey | controlKey) == 0 && functionKeys[new.key] == nil { pixFail("\(title(new)): \(L("Needs ⌘, ⌥ or ⌃"))") }
+    if let other = Action.allCases.first(where: { $0 != a && storedShortcut($0, pixDefaults) == new }) {
+        pixFail("\(title(new)): \(L("Already in use")) (\(other.id))")
+    }
+    if takenByMacOS(new) { pixFail("\(title(new)): \(L("Conflicts with macOS"))") }
+    if !registrable(new) { pixFail("\(title(new)): \(L("This shortcut can’t be used"))") }
+    let d = pixDefaults
+    d.set(new.key, forKey: "\(a.id).key")   // nosemgrep (a shortcut key code in the app's own defaults, not a secret)
+    d.set(new.mods, forKey: "\(a.id).mods")
+    d.synchronize()
+    DistributedNotificationCenter.default().postNotificationName(keysChanged, object: nil, userInfo: nil, deliverImmediately: true)
+    let held = heldBySibling(new).map { " (\(String(format: L("Used by %@"), $0)))" } ?? ""
+    print("\(a.id): \(title(new))\(held)")
+    exit(0)
+}
+
+/// Open at Login: no argument prints it, on / off sets it.
+@MainActor private func runLogin(_ args: [String], usage: String) -> Never {
+    guard args.count <= 1 else { pixFail(usage) }
+    if let word = args.first {
+        guard let on = ["on": true, "off": false][word] else { pixFail(usage) }
+        do {
+            if on {
+                if pixLogin.status == .requiresApproval {
+                    pixFail("Open at Login waits for approval: System Settings > General > Login Items & Extensions, turn Pixlift on.")
+                }
+                try pixLogin.register()
+            } else if pixLogin.status != .notRegistered {
+                try pixLogin.unregister()
+            }
+        } catch {
+            pixFail("Open at Login could not be turned \(on ? "on" : "off"): \(error.localizedDescription)")
+        }
+        let now = pixLogin.status == .enabled
+        guard now == on else { pixFail("Open at Login is still \(now ? "on" : "off").") }
+    }
+    print("openAtLogin: \(pixLogin.status == .enabled ? "yes" : "no")")
+    exit(0)
+}
+
+// The running app owns its updater (one Sparkle per app, and the install replaces the bundle it runs from), so the
+// check is asked of it; its replies are printed as they come. An installed update restarts Pixlift by itself.
+@MainActor private func runUpdate() -> Never {
+    guard pixRunning() else { pixFail("Pixlift is not running; start it first: \(pixliftCliName) start") }
+    let before = pixAppBundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+    let center = DistributedNotificationCenter.default()
+    var finished = false, heard = false, failed = false, installing: String?
+    let token = center.addObserver(forName: pixUpdateReply, object: nil, queue: .main) { n in
+        let text = n.userInfo?["message"] as? String ?? ""
+        let state = n.userInfo?["state"] as? String ?? ""
+        MainActor.assumeIsolated {
+            print(text)
+            heard = true
+            if state == "installing" { installing = n.userInfo?["version"] as? String }
+            if state == "error" { failed = true }
+            if state != "progress" { finished = true }
+        }
+    }
+    // Sent again every second until the first reply: an app just started may not listen yet (HoldQ CLI, measured
+    // 2026-12-09: a request right after `start` was lost). The id makes the repeats one request for the app.
+    let request = ["id": UUID().uuidString]
+    var sent = Date.distantPast
+    let answered = pixWait(180) {
+        if !heard && Date().timeIntervalSince(sent) >= 1 {
+            center.postNotificationName(pixUpdateRequest, object: nil, userInfo: request, deliverImmediately: true)
+            sent = Date()
+        }
+        return finished
+    }
+    center.removeObserver(token)
+    guard answered else { pixFail("No answer from Pixlift in 3 minutes.") }
+    if failed { exit(1) }
+    guard let installing else { exit(0) }
+    // The bundle on disk carries the new version and a new process runs from it (after a running recording ends).
+    let plist = pixAppBundle.bundleURL.appendingPathComponent("Contents/Info.plist")
+    let updated = pixWait(120) {
+        let v = (NSDictionary(contentsOf: plist)?["CFBundleShortVersionString"] as? String) ?? before
+        return v != before && pixRunning()
+    }
+    guard updated else { pixFail("The update to \(installing) did not finish in 2 minutes (a recording may be running: it installs when it stops).") }
+    print("Updated to \(installing); running.")
+    exit(0)
+}
+
+@MainActor func runPixliftCLI(_ rawArgs: [String]) -> Bool {
+    let exe = pixAppBundle.object(forInfoDictionaryKey: "CFBundleExecutable") as? String ?? "Pixlift"
+    let named = URL(fileURLWithPath: rawArgs[0]).lastPathComponent != exe
+    let rest = Array(rawArgs.dropFirst())
+    let usage = """
+    Usage: \(pixliftCliName) ocr FILE...                          extracts text (or QR code) from image files
+           \(pixliftCliName) screenshot [-o FILE] [--display N]   saves a full-screen PNG and prints its path
+           \(pixliftCliName) color X Y                            prints sRGB #RRGGBB of screen pixel at (X, Y)
+           \(pixliftCliName) status [--json]                      prints version, running state and destinations
+           \(pixliftCliName) keys [--json]                        prints each action's hot key
+           \(pixliftCliName) key ACTION SHORTCUT                  sets one: area, window, screen, record, text, colour; ⌥⌘7 or opt+cmd+7
+           \(pixliftCliName) save screenshots|recordings desktop|none|FOLDER   where captures are saved
+           \(pixliftCliName) clipboard screenshots|recordings on|off           whether captures are copied
+           \(pixliftCliName) login [on|off]                       Open at Login
+           \(pixliftCliName) start | stop                         starts Pixlift in the background / quits it
+           \(pixliftCliName) update                               checks for an update now and installs it silently
+           \(pixliftCliName) --version | --help
+    """
+
+    let guiFlags: Set<String> = ["--login", "--background", "--pasteboard"]
+    guard let cmd = rest.first else {
+        if named { print(usage); exit(0) }
+        return false
+    }
+
+    switch cmd {
+    case "--help", "-h":
+        print(usage); exit(0)
+    case "--version", "-V":
+        let v = pixAppBundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+        let n = pixAppBundle.object(forInfoDictionaryKey: "CFBundleName") as? String ?? "Pixlift"
+        print("\(n) \(v)"); exit(0)
+    case "--file", "ocr", "screenshot", "color", "status", "keys", "key", "save", "clipboard", "login", "start", "stop", "update":
+        break
+    default:
+        if named || (cmd.hasPrefix("--") && !guiFlags.contains(cmd)) { pixFail(usage) }
+        return false
+    }
+
+    if answersForItself() {
+        pixFail("\(pixliftCliName) works only from a terminal or script.")
+    }
+
+    let tail = Array(rest.dropFirst())
+    switch cmd {
+    case "--file", "ocr": runOCRFiles(tail)
+    case "screenshot": runScreenshot(tail, usage: usage)
+    case "color": runColor(tail, usage: usage)
+    case "status": runStatus(tail, usage: usage)
+    case "keys": runKeys(tail, usage: usage)
+    case "key": runKey(tail, usage: usage)
+    case "save": runSave(tail, usage: usage)
+    case "clipboard": runClipboard(tail, usage: usage)
+    case "login": runLogin(tail, usage: usage)
+    case "start":
+        guard tail.isEmpty else { pixFail(usage) }
+        if !pixRunning() { pixOpen() }
+        guard pixWait(10, pixRunning) else { pixFail("Pixlift did not start.") }
+        print("running: yes"); exit(0)
+    case "stop":
+        guard tail.isEmpty else { pixFail(usage) }
+        // A running recording is finished and delivered first (App.applicationShouldTerminate), hence the longer wait.
+        pixOthers().forEach { $0.terminate() }
+        guard pixWait(30, { !pixRunning() }) else { pixFail("Pixlift did not quit.") }
+        print("running: no"); exit(0)
+    case "update":
+        guard tail.isEmpty else { pixFail(usage) }
+        runUpdate()
+    default: pixFail(usage)
+    }
+}

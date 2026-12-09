@@ -1,0 +1,22 @@
+#!/bin/zsh
+# Off-screen tests: ./test <picture.png> builds the tests from the app's sources and runs names, clipboard
+# (a private pasteboard) and the audio mix. Kept: ./test leaves the binary at $TMPDIR/pixlift-tests for the
+# recording and key tests, run by hand: pixlift-tests record 8 out.mp4; pixlift-tests keys
+set -e
+cd "${0:A:h}"
+t=$TMPDIR/pixlift-tests
+[ -d vendor/Sparkle.framework ] || { echo "Run ./build first (it fetches Sparkle)"; exit 1; }
+# Sparkle is linked because updates.swift is compiled in; the tests never start it. Found beside the binary in an
+# app bundle (render) or in vendor/ here.
+swiftc -O -target arm64-apple-macos13.0 -F vendor -framework Sparkle -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
+  -Xlinker -rpath -Xlinker $PWD/vendor -o $t tests/main.swift app.swift control.swift capture.swift destinations.swift record.swift ocr.swift keys.swift updates.swift
+tmp=$(mktemp -d); trap 'rm -rf $tmp' EXIT
+$t names $tmp
+$t clipboard $1
+$t destinations $tmp
+$t sweep $tmp
+$t fallback $tmp $1
+$t mix $tmp/mix.wav
+$t qr
+$t parse
+echo Done
