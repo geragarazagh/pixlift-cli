@@ -10,7 +10,7 @@ import Carbon.HIToolbox
 let appName = Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String ?? "Pixlift"
 
 enum Action: CaseIterable {
-    case area, window, screen, record, text, colour
+    case area, window, screen, record, cancelRecording, text, colour
 
     var label: String {
         switch self {
@@ -20,16 +20,23 @@ enum Action: CaseIterable {
         case .record: return L("Record Entire Screen")
         case .text: return L("Copy Text")
         case .colour: return L("Copy Color")
+        case .cancelRecording: return L("Cancel Recording")
         }
     }
 
     /// ⌥⌘ with the digits his mouse already sends: 7 8 9 screenshots, 0 records, 6 text (OCR's key), 5 colour.
+    /// Cancel is ⌘Esc, STT's cancel key too: it is registered only while a recording runs (HotKeys.recording), and STT
+    /// takes it only while STT itself records (its event tap swallows it then), so each gets the press meant for it.
     var defaultShortcut: Shortcut {
+        if self == .cancelRecording { return Shortcut(key: kVK_Escape, mods: cmdKey) }
         let keys: [Action: Int] = [.area: kVK_ANSI_7, .window: kVK_ANSI_8, .screen: kVK_ANSI_9, .record: kVK_ANSI_0, .text: kVK_ANSI_6, .colour: kVK_ANSI_5]
         return Shortcut(key: keys[self]!, mods: cmdKey | optionKey)
     }
 
-    var id: String { "\(self)" }
+    var id: String { self == .cancelRecording ? "cancel-recording" : "\(self)" }
+
+    /// Keys that exist only while a recording runs: a held ⌘Esc would otherwise be taken from every other app.
+    var onlyWhileRecording: Bool { self == .cancelRecording }
 }
 
 @MainActor final class App: NSObject, NSApplicationDelegate {
@@ -63,6 +70,7 @@ enum Action: CaseIterable {
     private let enableControlServer: Bool
     private var recordingGeneration: UInt64 = 0
     private var systemStoppedGeneration: UInt64 = 0
+    private var cancelledGeneration: UInt64 = 0
     private var terminating = false
     var keys: HotKeys?
 
@@ -88,6 +96,7 @@ enum Action: CaseIterable {
         let active = isRecordingActive
         guard force || active != lastBroadcastRecording else { return }
         lastBroadcastRecording = active
+        keys?.recording = active
         if !active { Updates.shared.recordingStopped() }
         controlServer?.setRecording(active)
         if enableControlServer {
@@ -178,6 +187,7 @@ enum Action: CaseIterable {
         case .window: still(.window)
         case .screen: still(.screen)
         case .record: toggleRecording()
+        case .cancelRecording: cancelRecording()
         case .text: text()
         case .colour: colour()
         }
@@ -296,8 +306,8 @@ enum Action: CaseIterable {
         }
         do {
             let endedEarly = try await recorder.start(display: display.id, maxFPS: display.maxFPS, microphoneID: micID)
-            if endedEarly || terminating || systemStoppedGeneration == generation {
-                let stopTask = beginStopping(recorder, started: started)
+            if endedEarly || terminating || systemStoppedGeneration == generation || cancelledGeneration == generation {
+                let stopTask = beginStopping(recorder, started: started, keep: cancelledGeneration != generation)
                 await stopTask.value
             } else {
                 recordingState = .recording(recorder: recorder, started: started, generation: generation)
@@ -308,6 +318,20 @@ enum Action: CaseIterable {
             if !terminating {
                 report("\(appName): \(L("The recording did not start"))", "\(error)")
             }
+        }
+    }
+
+    /// Stops the running recording, whoever started it (the key, VatagaRec over the socket), and keeps nothing: no
+    /// file, no clipboard, the temporary file deleted. While it is still starting, the start is let finish and then
+    /// dropped the same way.
+    func cancelRecording() {
+        switch recordingState {
+        case .recording(let r, let started, _):
+            beginStopping(r, started: started, keep: false)
+        case .starting(let gen, _):
+            cancelledGeneration = gen
+        case .idle, .stopping:
+            return
         }
     }
 
@@ -323,15 +347,20 @@ enum Action: CaseIterable {
     }
 
     @discardableResult
-    private func beginStopping(_ recorder: Recorder, started: Date) -> Task<Void, Never> {
-        let task = Task { await self.finishRecording(recorder, started: started) }
+    private func beginStopping(_ recorder: Recorder, started: Date, keep: Bool = true) -> Task<Void, Never> {
+        let task = Task { await self.finishRecording(recorder, started: started, keep: keep) }
         recordingState = .stopping(task: task)
         return task
     }
 
-    private func finishRecording(_ recorder: Recorder, started: Date) async {
+    private func finishRecording(_ recorder: Recorder, started: Date, keep: Bool) async {
         defer { recordingState = .idle }
         do {
+            guard keep else {
+                try? await recorder.stop()   // finished before the delete, so no writer still holds the file
+                try? FileManager.default.removeItem(at: recorder.file)
+                return
+            }
             try await recorder.stop()
             try place(recorder.file, .video, date: started, ext: "mp4")
         } catch {

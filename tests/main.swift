@@ -334,6 +334,73 @@ case "mix":
     out.withUnsafeBufferPointer { pcm.floatChannelData![0].update(from: $0.baseAddress!, count: out.count) }
     try! file.write(from: pcm)
 
+case "formats":
+    // The microphone's format changing mid-recording, as measured 2026-12-09: when another app turns on voice
+    // processing (a FaceTime call answered), the built-in microphone's buffers turn from 1 channel to 3 channels,
+    // 48 kHz float, non-interleaved, with no channel layout, and back when the call ends. Before the fix
+    // AVAudioFormat(cmAudioFormatDescription:) gave nil for the 3-channel ones and AVAudioPCMBuffer crashed.
+    // Here: 1 s mono, 1 s 3-channel, 1 s mono, then 4 and 8 channels, a zero-rate and a non-PCM description;
+    // the mixer must keep the tone in both channels through every switch and drop what it cannot read.
+    let start = CMTime(value: 1_000_000, timescale: 1000)
+    let mixer = Mixer(start: start)
+    var out: [Float] = []
+    func collect(_ b: CMSampleBuffer?) {
+        guard let b, let block = CMSampleBufferGetDataBuffer(b) else { return }
+        var len = 0; var ptr: UnsafeMutablePointer<CChar>?
+        CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &len, dataPointerOut: &ptr)
+        ptr!.withMemoryRebound(to: Float.self, capacity: len / 4) { out.append(contentsOf: UnsafeBufferPointer(start: $0, count: len / 4)) }
+    }
+    func planar(channels: Int, rate: Double = 48000, formatID: AudioFormatID = kAudioFormatLinearPCM, at: Double, frames: Int, phase: inout Double) -> CMSampleBuffer? {
+        var asbd = AudioStreamBasicDescription(mSampleRate: rate, mFormatID: formatID,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved,
+            mBytesPerPacket: 4, mFramesPerPacket: 1, mBytesPerFrame: 4, mChannelsPerFrame: UInt32(channels), mBitsPerChannel: 32, mReserved: 0)
+        var desc: CMAudioFormatDescription?
+        guard CMAudioFormatDescriptionCreate(allocator: nil, asbd: &asbd, layoutSize: 0, layout: nil, magicCookieSize: 0, magicCookie: nil,
+                                             extensions: nil, formatDescriptionOut: &desc) == noErr, let desc else { return nil }
+        // One plane per channel, the same 1000 Hz tone in each (as a mic array hears one voice).
+        var tone = [Float](repeating: 0, count: frames)
+        for i in 0..<frames { tone[i] = Float(sin(phase) * 0.4); phase += 2 * .pi * 1000 / 48000 }
+        let samples = Array([[Float]](repeating: tone, count: channels).joined())
+        let bytes = samples.count * 4
+        var block: CMBlockBuffer?
+        CMBlockBufferCreateWithMemoryBlock(allocator: nil, memoryBlock: nil, blockLength: bytes, blockAllocator: nil, customBlockSource: nil,
+                                           offsetToData: 0, dataLength: bytes, flags: 0, blockBufferOut: &block)
+        samples.withUnsafeBytes { _ = CMBlockBufferReplaceDataBytes(with: $0.baseAddress!, blockBuffer: block!, offsetIntoDestination: 0, dataLength: bytes) }
+        var s: CMSampleBuffer?
+        CMAudioSampleBufferCreateReadyWithPacketDescriptions(allocator: nil, dataBuffer: block!, formatDescription: desc, sampleCount: frames,
+            presentationTimeStamp: start + CMTime(seconds: at, preferredTimescale: 1_000_000_000), packetDescriptions: nil, sampleBufferOut: &s)
+        return s
+    }
+    // Each second: (channels, rate, format); 512-frame buffers as the microphone delivers them.
+    let plan: [(Int, Double, AudioFormatID)] = [(1, 48000, kAudioFormatLinearPCM), (3, 48000, kAudioFormatLinearPCM), (1, 48000, kAudioFormatLinearPCM),
+                                                 (4, 48000, kAudioFormatLinearPCM), (8, 48000, kAudioFormatLinearPCM),
+                                                 (3, 0, kAudioFormatLinearPCM), (3, 48000, kAudioFormatMPEG4AAC), (1, 48000, kAudioFormatLinearPCM)]
+    var phase = 0.0, t = 0.0, made = 0, refused = 0
+    for (channels, rate, id) in plan {
+        let end = t + 1
+        while t < end - 1e-9 {
+            if let s = planar(channels: channels, rate: rate, formatID: id, at: t, frames: 512, phase: &phase) { mixer.add(s, source: 1); made += 1 } else { refused += 1 }
+            t += 512 / 48000
+            collect(mixer.take())
+        }
+    }
+    collect(mixer.take(all: true))
+    print("buffers fed \(made), descriptions CoreMedia refused to make \(refused), mixed frames \(out.count / 2)")
+    func power(_ f: Double, ch: Int, from: Double, to: Double) -> Double {
+        let a = Int(from * 48000), b = min(Int(to * 48000), out.count / 2)
+        guard b > a else { return 0 }
+        let k = 2 * cos(2 * .pi * f / 48000); var s1 = 0.0, s2 = 0.0
+        for i in a..<b { let s0 = Double(out[2 * i + ch]) + k * s1 - s2; s2 = s1; s1 = s0 }
+        return (s1 * s1 + s2 * s2 - k * s1 * s2) / Double((b - a) * (b - a))
+    }
+    for (i, (channels, rate, id)) in plan.enumerated() {
+        let p = (0..<2).map { power(1000, ch: $0, from: Double(i) + 0.1, to: Double(i) + 0.9) }
+        let readable = rate > 0 && id == kAudioFormatLinearPCM
+        print(String(format: "second %d: %d ch %@ -> L %.4f R %.4f", i, channels, readable ? "PCM" : "unreadable", p[0], p[1]))
+        check(readable ? p.allSatisfy { $0 > 0.03 } : p.allSatisfy { $0 < 0.001 }, readable ? "\(channels) ch: tone in both channels" : "unreadable second dropped as silence")
+    }
+    check(out.allSatisfy { abs($0) <= 1 }, "nothing over full scale")
+
 case "record":
     // args: seconds out.mp4 [nomic]: the app's own recorder on the display under the pointer.
     let seconds = Double(args[2])!

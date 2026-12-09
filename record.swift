@@ -33,12 +33,30 @@ final class Mixer {
 
     init(start: CMTime) { self.start = start }
 
-    /// Converts any PCM sample buffer to 48 kHz stereo float. Mono goes to both channels.
+    /// A sample's format, or nil when it is not linear PCM the mixer can read (such a buffer is dropped, the
+    /// recording goes on). Not AVAudioFormat(cmAudioFormatDescription:): Swift imports it as non-failable, yet it
+    /// returns nil for more than two channels without a channel layout, which is what the built-in microphone
+    /// delivers while another app runs voice processing (a FaceTime call; 3 channels, measured 2026-12-09), and
+    /// that nil crashed AVAudioPCMBuffer. Such channels get a discrete layout here, so they can be read.
+    static func format(of desc: CMAudioFormatDescription) -> AVAudioFormat? {
+        guard var asbd = CMAudioFormatDescriptionGetStreamBasicDescription(desc)?.pointee,
+              asbd.mFormatID == kAudioFormatLinearPCM, asbd.mChannelsPerFrame > 0, asbd.mSampleRate > 0 else { return nil }
+        var size = 0
+        if let layout = CMAudioFormatDescriptionGetChannelLayout(desc, sizeOut: &size), size > 0 {
+            return AVAudioFormat(streamDescription: &asbd, channelLayout: AVAudioChannelLayout(layout: layout))
+        }
+        if asbd.mChannelsPerFrame <= 2 { return AVAudioFormat(streamDescription: &asbd) }
+        guard let discrete = AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | asbd.mChannelsPerFrame) else { return nil }
+        return AVAudioFormat(streamDescription: &asbd, channelLayout: discrete)
+    }
+
+    /// Converts any PCM sample buffer to 48 kHz stereo float. Mono goes to both channels; of more than two, the
+    /// first two are taken.
     func pcm(_ sample: CMSampleBuffer, source: Int) -> AVAudioPCMBuffer? {
         guard let desc = CMSampleBufferGetFormatDescription(sample),
-              let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(desc)?.pointee else { return nil }
+              let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(desc)?.pointee,
+              let inFormat = Mixer.format(of: desc) else { return nil }
         let frames = AVAudioFrameCount(CMSampleBufferGetNumSamples(sample))
-        let inFormat = AVAudioFormat(cmAudioFormatDescription: desc)
         guard frames > 0, let input = AVAudioPCMBuffer(pcmFormat: inFormat, frameCapacity: frames) else { return nil }
         input.frameLength = frames
         guard CMSampleBufferCopyPCMDataIntoAudioBufferList(sample, at: 0, frameCount: Int32(frames), into: input.mutableAudioBufferList) == noErr else { return nil }
@@ -52,6 +70,7 @@ final class Mixer {
         if converters[source]?.inputFormat != inFormat {
             converters[source] = AVAudioConverter(from: inFormat, to: format)
             if asbd.mChannelsPerFrame == 1 { converters[source]?.channelMap = [0, 0] }
+            if asbd.mChannelsPerFrame > 2 { converters[source]?.channelMap = [0, 1] }
         }
         guard let converter = converters[source] else { return nil }
         let capacity = AVAudioFrameCount(Double(frames) * Mixer.rate / asbd.mSampleRate) + 32
@@ -338,8 +357,11 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
                     let session = AVCaptureSession()
                     let input = try AVCaptureDeviceInput(device: device)
                     let output = AVCaptureAudioDataOutput()
+                    // Two channels asked for, not the device's own count: that count changes mid-recording (the
+                    // built-in microphone goes 1 -> 3 channels while a FaceTime call runs voice processing, measured
+                    // 2026-12-09), and with the key set the output keeps 2 through it (a mono mic on both).
                     output.audioSettings = [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: Mixer.rate, AVLinearPCMBitDepthKey: 32,
-                                            AVLinearPCMIsFloatKey: true, AVLinearPCMIsNonInterleaved: true]
+                                            AVLinearPCMIsFloatKey: true, AVLinearPCMIsNonInterleaved: true, AVNumberOfChannelsKey: 2]
                     output.setSampleBufferDelegate(self, queue: queue)
                     if session.canAddInput(input) { session.addInput(input) }
                     if session.canAddOutput(output) { session.addOutput(output) }

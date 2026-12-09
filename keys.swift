@@ -155,6 +155,10 @@ func report(_ title: String, _ details: String) {
     var hotKeys: [EventHotKeyRef?]
     var holder: [String?]          // a sibling app holding the action's key
     var failed: [Bool]             // the action's key was refused
+    /// A recording runs: the keys that exist only then (Action.onlyWhileRecording) are registered, and let go after.
+    var recording = false {
+        didSet { if recording != oldValue { for i in actions.indices where actions[i].onlyWhileRecording { register(i) } } }
+    }
 
     init(_ actions: [Action] = Action.allCases, defaults: UserDefaults = .standard, run: @escaping (Action) -> Void) {
         self.actions = actions
@@ -195,12 +199,14 @@ func report(_ title: String, _ details: String) {
     func describe(_ i: Int) -> String {
         if let h = holder[i] { return String(format: L("Used by %@"), h) }
         if failed[i] { return L("This shortcut can’t be used") }
+        if actions[i].onlyWhileRecording && !recording { return title(shortcuts[i]) }
         return hotKeys[i] == nil ? L("None") : title(shortcuts[i])
     }
 
     func register(_ i: Int) {
         if let k = hotKeys[i] { UnregisterEventHotKey(k) }
         hotKeys[i] = nil
+        guard recording || !actions[i].onlyWhileRecording else { failed[i] = false; holder[i] = nil; return }
         holder[i] = heldBySibling(shortcuts[i])
         guard holder[i] == nil else { failed[i] = false; return }
         var ref: EventHotKeyRef?
