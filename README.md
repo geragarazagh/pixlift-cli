@@ -2,9 +2,9 @@
 
 # Pixlift CLI
 
-Screenshots and screen recording for Mac, plus text and color from the screen, one key each, with no window. Set once in a terminal; updates install themselves.
+Pixlift without its window: screenshots and screen recording for Mac, plus text and color from the screen, set from the command line by a person or an AI agent. Each capture is saved, copied to the clipboard, or both.
 
-Apple silicon. The same app with a settings window: [Pixlift](https://github.com/geragarazagh/pixlift).
+Apple silicon.
 
 ## Install
 
@@ -14,4 +14,24 @@ pixlift-cli start
 pixlift-cli login on
 ```
 
-`pixlift-cli --help` lists every command.
+Or download [`Pixlift.dmg`](https://github.com/geragarazagh/pixlift-cli/releases/latest/download/Pixlift.dmg).
+
+## Commands
+
+```text
+Usage: pixlift-cli ocr FILE...                          extracts text (or QR code) from image files
+       pixlift-cli screenshot [-o FILE] [--display N]   saves a full-screen PNG and prints its path
+       pixlift-cli color X Y                            prints sRGB #RRGGBB of screen pixel at (X, Y)
+       pixlift-cli status [--json]                      prints version, running state and destinations
+       pixlift-cli keys [--json]                        prints each action's hot key
+       pixlift-cli key ACTION SHORTCUT                  sets one: area, window, screen, record, text, colour,
+                                                              cancel-recording (on only while recording); ⌥⌘7 or opt+cmd+7
+       pixlift-cli save screenshots|recordings desktop|none|FOLDER   where captures are saved
+       pixlift-cli clipboard screenshots|recordings on|off           whether captures are copied
+       pixlift-cli login [on|off]                       Open at Login
+       pixlift-cli start | stop                         starts Pixlift in the background / quits it
+       pixlift-cli update                               checks for an update now and installs it silently
+       pixlift-cli --version | --help
+```
+
+The same app with its window: [Pixlift](https://github.com/geragarazagh/pixlift).
