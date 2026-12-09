@@ -12,8 +12,6 @@
 
 import AppKit
 
-startInBackgroundIfAtLogin()
-
 // True when macOS counts this process as its own responsible program, so its permissions are the app's own: launched as
 // an app (`open -n -a Pixlift --args …`), as a launchd job, or with responsibility disclaimed. Run from Terminal, the
 // responsible program is Terminal and its permissions apply. The lookup is libsystem's
@@ -37,6 +35,8 @@ _ = MainActor.assumeIsolated { runPixliftCLI(args) }
 // picked folder's, which saving screenshots there needs) and hand their text to that program, and --pasteboard would
 // send every capture to a pasteboard of its choosing.
 let commandLine = !answersForItself()
+// The app proper (launched as an app or by launchd), not a test run from a terminal (--pasteboard): one watched copy.
+if !commandLine { MainActor.assumeIsolated { joinLoginJob() } }
 let pasteboard = commandLine && args.count > 2 && args[1] == "--pasteboard" ? NSPasteboard(name: .init(args[2])) : .general
 
 MainActor.assumeIsolated {

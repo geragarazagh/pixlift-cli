@@ -5,12 +5,12 @@ Pixlift with no window: screenshots, screen recording, OCR and colour from the s
 ## Architecture
 
 - `main.swift` — entry point, `answersForItself()` guard, calls `runPixliftCLI`.
-- `cli.swift` — `pixlift-cli`: the windowed edition's `ocr`, `screenshot`, `color`, `status`, `--file` (same output), plus what the window set: `keys`, `key`, `save`, `clipboard`, `login`, `start`, `stop`, `update`; the `--login` launch-agent trampoline (`open -g` and exit).
+- `cli.swift` — `pixlift-cli`: the windowed edition's `ocr`, `screenshot`, `color`, `status`, `--file` (same output), plus what the window set: `keys`, `key`, `save`, `clipboard`, `login`, `start`, `stop`, `update`; Open at Login as a launchd job running the app with `KeepAlive {Crashed}` (restarted after a crash, not after a clean quit) and `joinLoginJob()`, which keeps the running copy the job's own (any other launch kickstarts the job and exits; `login on`/`off` quit the running copy cleanly first, since unregistering kills the job's copy by signal).
 - `keys.swift` — Carbon hot keys per action (`<action>.key` / `.mods` in defaults), shortcut parsing and checks (needs ⌘/⌥/⌃, duplicates, macOS's own keys, OCR/#HEX siblings); reloads on the `com.geragaraza.pixlift.cli.keys` distributed notification; `report()` writes faults to stderr.
 - `app.swift` — `App` delegate, hot-key actions, permissions (macOS's own prompt once, then stderr), recording state machine. No alert anywhere.
 - `capture.swift` — `/usr/sbin/screencapture` wrapper, names `yyyy-MM-dd HH-mm-ss`, clipboard provider.
 - `destinations.swift` — per-kind (`shot`, `video`) save/clipboard settings, the both-off refusal, one-time `com.apple.screencapture` migration.
-- `record.swift` — ScreenCaptureKit H.264 recorder + system audio & mic mixed into one AAC track.
+- `record.swift` — ScreenCaptureKit H.264 recorder + system audio & mic mixed into one AAC track; written as a QuickTime movie with a fragment every 10 s and remuxed (passthrough) to MP4 when finished (`MovieFile`), so a crash loses at most the last 10 s: the next launch delivers the leftover movie (`App.recoverRecordings`).
 - `ocr.swift` — Vision text recognition + QR fallback.
 - `control.swift` — local Unix socket `~/Library/Application Support/Pixlift/control.sock` (`state`, `toggle`, `start`, `stop`) and the `com.geragaraza.pixlift.recordingStateChanged` broadcast.
 - `updates.swift` — Sparkle 2.10.1 with a user driver that shows nothing; installs at once through `updater(_:willInstallUpdateOnQuit:immediateInstallationBlock:)`, but after a running recording ends; `pixlift-cli update` asks the running app over a distributed notification and prints its replies.

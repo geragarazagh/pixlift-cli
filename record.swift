@@ -1,4 +1,5 @@
-// Recording the whole screen: video, the Mac's sound and the microphone, into one MP4.
+// Recording the whole screen: video, the Mac's sound and the microphone, into one MP4 (written as a fragmented
+// QuickTime movie first, so a crash loses seconds: MovieFile).
 //
 // Why it is built this way (macOS 27.2.1, measured 2026-11-14):
 // - Reference: macOS's own recording (screencapture -v, the same as ScreenCaptureKit's SCRecordingOutput on
@@ -16,6 +17,55 @@
 
 import AVFoundation
 @preconcurrency import ScreenCaptureKit
+
+/// The recording's file: written as a fragmented QuickTime movie (Recorder.Core), delivered as MP4.
+enum MovieFile {
+    static let prefix = "pixlift-"
+
+    /// A new temporary movie for a recording.
+    static func temporary() -> URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("\(prefix)\(UUID().uuidString).mov")
+    }
+
+    /// Copies the movie's samples unchanged into an MP4 beside it (no re-encoding: a disk copy's time) with the index at
+    /// the front, so Telegram and browsers start playing before the end has loaded, and deletes the movie. A movie
+    /// that cannot be read (killed before its first fragment) throws.
+    static func mp4(from mov: URL) async throws -> URL {
+        let out = mov.deletingPathExtension().appendingPathExtension("mp4")
+        try? FileManager.default.removeItem(at: out)
+        let asset = AVURLAsset(url: mov)
+        guard let session = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetPassthrough) else {
+            throw NSError(domain: "Pixlift", code: 5, userInfo: [NSLocalizedDescriptionKey: "The recording could not be read"])
+        }
+        session.shouldOptimizeForNetworkUse = true
+        if #available(macOS 15, *) {
+            try await session.export(to: out, as: .mp4)
+        } else {
+            session.outputURL = out
+            session.outputFileType = .mp4
+            await session.export()
+            if let e = session.error { throw e }
+            guard session.status == .completed else {
+                throw NSError(domain: "Pixlift", code: 5, userInfo: [NSLocalizedDescriptionKey: "The recording could not be converted"])
+            }
+        }
+        try? FileManager.default.removeItem(at: mov)
+        return out
+    }
+
+    /// Movies left in the temporary folder by a recording that never finished (Pixlift crashed or was killed), oldest
+    /// first. Only called at launch, when no recording of this app runs.
+    static func leftovers() -> [URL] {
+        let dir = FileManager.default.temporaryDirectory
+        let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.creationDateKey])) ?? []
+        return files.filter { $0.lastPathComponent.hasPrefix(prefix) && $0.pathExtension == "mov" }
+            .sorted { created($0) < created($1) }
+    }
+
+    static func created(_ url: URL) -> Date {
+        (try? url.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? Date()
+    }
+}
 
 /// Sums sound from several sources by their timestamps into one 48 kHz stereo stream.
 /// A source's buffers follow each other without gaps or overlaps; a timestamp more than 50 ms off the
@@ -317,7 +367,14 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
         ) throws {
             self.queue = queue
             self.onSystemStop = onSystemStop
-            writer = try AVAssetWriter(outputURL: file, fileType: .mp4)
+            // A QuickTime movie with a fragment every 10 s (movieFragmentInterval), as AVCaptureMovieFileOutput writes by
+            // default: a crash leaves a movie playable up to the last fragment instead of one with no moov at all (the
+            // 54-minute take lost 2026-12-09). Measured on macOS 27.2 the same day: with .mov the finished file is
+            // defragmented into a plain movie and a killed one plays to its last fragment; with .mp4 the writer kept
+            // the fragments and lost the tail even of a finished file (4.1 s of 7). So .mov while recording, and
+            // MovieFile.mp4 turns the result into the MP4 that is delivered.
+            writer = try AVAssetWriter(outputURL: file, fileType: .mov)
+            writer.movieFragmentInterval = CMTime(seconds: 10, preferredTimescale: 600)
             audio = AVAssetWriterInput(mediaType: .audio, outputSettings: [
                 AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: Mixer.rate, AVNumberOfChannelsKey: 2, AVEncoderBitRateKey: 192_000])
             audio.expectsMediaDataInRealTime = true

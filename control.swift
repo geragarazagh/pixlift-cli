@@ -117,6 +117,10 @@ final class ControlServer: @unchecked Sendable {   // all socket and state field
         var gid: gid_t = 0
         guard getpeereid(fd, &uid, &gid) == 0, uid == getuid() else { return }
 
+        // A client that hangs up before the reply must not take Pixlift down: without this the write raises SIGPIPE,
+        // which kills the process (measured 2026-12-09: a test client that closed at once killed Pixlift mid-start).
+        var one: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
         var tv = timeval(tv_sec: 1, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))

@@ -123,6 +123,7 @@ enum Action: CaseIterable {
         destinations.migrate(macOS: Destinations.macOSPrefs())   // before `launched` is set: it tells 0.1 upgraders apart
         UserDefaults.standard.set(true, forKey: "launched")   // the windowed edition's first-launch flag, shared domain
         clipboardFiles.sweep()
+        recoverRecordings()
         sweeper = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.clipboardFiles.sweep() }
         }
@@ -299,7 +300,7 @@ enum Action: CaseIterable {
             return
         }
         let display = displayUnderPointer()
-        let temp = FileManager.default.temporaryDirectory.appendingPathComponent("pixlift-\(UUID().uuidString).mp4")
+        let temp = MovieFile.temporary()
         let started = Date()
         let recorder = Recorder(file: temp) { [weak self] in
             Task { @MainActor in self?.handleSystemStop(generation: generation) }
@@ -346,6 +347,36 @@ enum Action: CaseIterable {
         }
     }
 
+    /// A recording cut short (Pixlift crashed or was killed) left its movie in the temporary folder, playable up to its
+    /// last 10-second fragment (MovieFile). At the next launch, which after a crash is launchd's restart seconds later,
+    /// it is delivered as MP4 under the time it started: to the recordings folder, or the Desktop when that folder is
+    /// gone or recordings are not saved to one; never to the clipboard, which the person may be using by then. A movie
+    /// with nothing readable in it (killed before its first fragment) is deleted.
+    private func recoverRecordings() {
+        let movies = MovieFile.leftovers()
+        guard !movies.isEmpty else { return }
+        Task {
+            for mov in movies {
+                let date = MovieFile.created(mov)
+                var file = mov, ext = "mov"
+                if let mp4 = try? await MovieFile.mp4(from: mov) {
+                    file = mp4; ext = "mp4"
+                } else {
+                    let length = (try? await AVURLAsset(url: mov).load(.duration))?.seconds ?? 0
+                    if !(length > 0) {
+                        try? FileManager.default.removeItem(at: mov)
+                        continue
+                    }
+                }
+                let folder = destinations.folder(.video)?.url ?? desktop
+                let saved = (try? deliver(file, to: folder, date: date, ext: ext)) ?? (try? deliver(file, to: desktop, date: date, ext: ext))
+                let note = saved.map { "\(appName): a recording cut short was saved: \($0.path)\n" }
+                    ?? "\(appName): a recording cut short could not be saved: \(file.path)\n"
+                FileHandle.standardError.write(Data(note.utf8))
+            }
+        }
+    }
+
     @discardableResult
     private func beginStopping(_ recorder: Recorder, started: Date, keep: Bool = true) -> Task<Void, Never> {
         let task = Task { await self.finishRecording(recorder, started: started, keep: keep) }
@@ -362,9 +393,12 @@ enum Action: CaseIterable {
                 return
             }
             try await recorder.stop()
-            try place(recorder.file, .video, date: started, ext: "mp4")
+            // Delivered as MP4; a movie that will not convert is delivered as the movie itself rather than lost.
+            let mp4 = try? await MovieFile.mp4(from: recorder.file)
+            try place(mp4 ?? recorder.file, .video, date: started, ext: mp4 == nil ? "mov" : "mp4")
         } catch {
             try? FileManager.default.removeItem(at: recorder.file)
+            try? FileManager.default.removeItem(at: recorder.file.deletingPathExtension().appendingPathExtension("mp4"))
             if !terminating {
                 report("\(appName): \(L("The recording was not saved"))", "\(error)")
             }
