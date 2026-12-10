@@ -2,7 +2,7 @@
 
 # Pixlift CLI
 
-Pixlift without its window: screenshots and screen recording for Mac, plus text and color from the screen, set from the command line by a person or an AI agent. Each capture is saved, copied to the clipboard, or both.
+Pixlift without its window: screenshots and screen recording for Mac, plus text and color from the screen, set from the command line by a person or an agent. Each capture is saved, copied to the clipboard, or both.
 
 Apple silicon.
 
