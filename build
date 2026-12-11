@@ -45,7 +45,7 @@ done
 # An explicit minimum: by default swiftc targets this Mac's macOS and every older system refuses the result.
 # 13: ScreenCaptureKit's system sound and Vision's Cyrillic both start there. Apple silicon only.
 swiftc -O -target arm64-apple-macos$min -F vendor -framework Sparkle -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
-  -o "$app/Contents/MacOS/$name" main.swift cli.swift keys.swift app.swift control.swift capture.swift destinations.swift record.swift ocr.swift updates.swift
+  -o "$app/Contents/MacOS/$name" main.swift cli.swift keys.swift order.swift app.swift control.swift capture.swift destinations.swift record.swift ocr.swift updates.swift
 
 # App icon, Apple's way (apps.md, «Icons»): the picture from icon.swift, the plate is the system's own fill, compiled
 # by Xcode's actool into Assets.car (macOS 26+ switch it with the theme) and AppIcon.icns (Apple's light rendition, 13-15).

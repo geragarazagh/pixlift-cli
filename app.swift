@@ -25,8 +25,8 @@ enum Action: CaseIterable {
     }
 
     /// ⌥⌘ with the digits his mouse already sends: 7 8 9 screenshots, 0 records, 6 text (OCR's key), 5 colour.
-    /// Cancel is ⌘Esc, STT's cancel key too: it is registered only while a recording runs (HotKeys.recording), and STT
-    /// takes it only while STT itself records (its event tap swallows it then), so each gets the press meant for it.
+    /// Cancel is ⌘Esc, STT's cancel key too: it is registered only while a recording runs (HotKeys.recording), and
+    /// with both recording the press goes to the one started last (order.swift), the next press to the other.
     var defaultShortcut: Shortcut {
         if self == .cancelRecording { return Shortcut(key: kVK_Escape, mods: cmdKey) }
         let keys: [Action: Int] = [.area: kVK_ANSI_7, .window: kVK_ANSI_8, .screen: kVK_ANSI_9, .record: kVK_ANSI_0, .text: kVK_ANSI_6, .colour: kVK_ANSI_5]
@@ -120,6 +120,7 @@ enum Action: CaseIterable {
     func applicationDidFinishLaunching(_ n: Notification) {
         Updates.shared.recording = { [weak self] in self?.isRecordingActive ?? false }
         Updates.shared.start()   // the daily check, silent (updates.swift)
+        RecordingOrder.shared.listen()   // which recording ⌘Esc cancels when STT records too
         destinations.migrate(macOS: Destinations.macOSPrefs())   // before `launched` is set: it tells 0.1 upgraders apart
         UserDefaults.standard.set(true, forKey: "launched")   // the windowed edition's first-launch flag, shared domain
         clipboardFiles.sweep()

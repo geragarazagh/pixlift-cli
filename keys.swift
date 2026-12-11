@@ -170,7 +170,10 @@ func report(_ title: String, _ details: String) {
 
         onHotKey = { [weak self] n in
             guard let self, n >= 1, Int(n) <= self.actions.count else { return }
-            self.run(self.actions[Int(n) - 1])
+            let i = Int(n) - 1
+            // Cancel Recording: the press is another app's when that app's recording started later (order.swift).
+            if self.actions[i].onlyWhileRecording && !RecordingOrder.shared.isLatest(key: self.shortcuts[i].key, mods: self.shortcuts[i].mods) { return }
+            self.run(self.actions[i])
         }
         var specs = [EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))]
         InstallEventHandler(GetApplicationEventTarget(), { _, event, _ in
@@ -206,15 +209,23 @@ func report(_ title: String, _ details: String) {
     func register(_ i: Int) {
         if let k = hotKeys[i] { UnregisterEventHotKey(k) }
         hotKeys[i] = nil
-        guard recording || !actions[i].onlyWhileRecording else { failed[i] = false; holder[i] = nil; return }
+        guard recording || !actions[i].onlyWhileRecording else { failed[i] = false; holder[i] = nil; announceCancel(i); return }
         holder[i] = heldBySibling(shortcuts[i])
-        guard holder[i] == nil else { failed[i] = false; return }
+        guard holder[i] == nil else { failed[i] = false; announceCancel(i); return }
         var ref: EventHotKeyRef?
         let id = EventHotKeyID(signature: OSType(0x4B45_5931), id: UInt32(i + 1))
         failed[i] = RegisterEventHotKey(UInt32(shortcuts[i].key), UInt32(shortcuts[i].mods), id, GetApplicationEventTarget(), 0, &ref) != noErr
         hotKeys[i] = failed[i] ? nil : ref
         // No window to say it in: a refused key goes to stderr; `pixlift-cli keys` shows it too.
         if failed[i] { report("\(appName): \(actions[i].id)", "\(title(shortcuts[i])): \(L("This shortcut can’t be used"))") }
+        announceCancel(i)
+    }
+
+    /// Tells the other recording apps (order.swift) which cancel key this recording listens to, or that none: the key
+    /// is off, held by a sibling, refused, or the recording has ended.
+    private func announceCancel(_ i: Int) {
+        guard actions[i].onlyWhileRecording else { return }
+        RecordingOrder.shared.set(cancelKey: hotKeys[i] == nil ? nil : (shortcuts[i].key, shortcuts[i].mods))
     }
 
     /// Reads every key from the settings again (a `pixlift-cli key` changed one) and registers them.

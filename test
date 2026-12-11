@@ -9,7 +9,7 @@ t=$TMPDIR/pixlift-tests
 # Sparkle is linked because updates.swift is compiled in; the tests never start it. Found beside the binary in an
 # app bundle (render) or in vendor/ here.
 swiftc -O -target arm64-apple-macos13.0 -F vendor -framework Sparkle -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
-  -Xlinker -rpath -Xlinker $PWD/vendor -o $t tests/main.swift app.swift control.swift capture.swift destinations.swift record.swift ocr.swift keys.swift updates.swift
+  -Xlinker -rpath -Xlinker $PWD/vendor -o $t tests/main.swift app.swift control.swift capture.swift destinations.swift record.swift ocr.swift keys.swift order.swift updates.swift
 tmp=$(mktemp -d); trap 'rm -rf $tmp' EXIT
 $t names $tmp
 $t clipboard $1
