@@ -459,7 +459,7 @@ private func pixAction(_ word: String) -> Action? {
     let usage = """
     Usage: \(pixliftCliName) ocr FILE...                          extracts text (or QR code) from image files
            \(pixliftCliName) screenshot [-o FILE] [--display N]   saves a full-screen PNG and prints its path
-           \(pixliftCliName) color X Y                            prints sRGB #RRGGBB of screen pixel at (X, Y)
+           \(pixliftCliName) color X Y                            prints sRGB #RRGGBB of the screen pixel at (X, Y)
            \(pixliftCliName) status [--json]                      prints version, running state and destinations
            \(pixliftCliName) keys [--json]                        prints each action's hot key
            \(pixliftCliName) key ACTION SHORTCUT                  sets one: area, window, screen, record, text, colour,

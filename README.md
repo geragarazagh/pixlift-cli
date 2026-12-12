@@ -21,7 +21,7 @@ Or download [`Pixlift.dmg`](https://github.com/geragarazagh/pixlift-cli/releases
 ```text
 Usage: pixlift-cli ocr FILE...                          extracts text (or QR code) from image files
        pixlift-cli screenshot [-o FILE] [--display N]   saves a full-screen PNG and prints its path
-       pixlift-cli color X Y                            prints sRGB #RRGGBB of screen pixel at (X, Y)
+       pixlift-cli color X Y                            prints sRGB #RRGGBB of the screen pixel at (X, Y)
        pixlift-cli status [--json]                      prints version, running state and destinations
        pixlift-cli keys [--json]                        prints each action's hot key
        pixlift-cli key ACTION SHORTCUT                  sets one: area, window, screen, record, text, colour,
