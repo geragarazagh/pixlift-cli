@@ -485,6 +485,70 @@ case "qr":
     }
     sem.wait()
 
+case "tables":
+    // Copy Text keeps a table's rows (cells joined by tabs, in order) and a page's columns (one column after the other);
+    // plain text comes out as before. The document reader that knows tables exists from macOS 26.
+    guard #available(macOS 26, *) else { print("SKIP tables: macOS 26 or later"); break }
+    func picture(_ size: CGSize, _ draw: () -> Void) -> CGImage {
+        let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width), pixelsHigh: Int(size.height), bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        NSColor.white.setFill(); NSRect(origin: .zero, size: size).fill()
+        draw()
+        NSGraphicsContext.restoreGraphicsState()
+        return rep.cgImage!
+    }
+    let font = [NSAttributedString.Key.font: NSFont.systemFont(ofSize: 26), .foregroundColor: NSColor.black]
+    // A price list with a grid: a long first column, numbers on the right, Russian and English.
+    let rows = [["Товар", "Qty", "Price", "Сумма"], ["Кофе в зёрнах", "2", "489,90", "979,80"], ["Apple AirTag", "1", "3 999,00", "3 999,00"],
+                ["Молоко 2,5%", "6", "42,50", "255,00"], ["USB-C cable", "3", "299,99", "899,97"], ["Хлеб бородинский", "2", "54,90", "109,80"]]
+    let widths: [CGFloat] = [320, 120, 180, 180], rowH: CGFloat = 56
+    let table = picture(CGSize(width: 880, height: rowH * CGFloat(rows.count) + 40)) {
+        NSColor(white: 0.75, alpha: 1).setStroke()
+        for (r, row) in rows.enumerated() {
+            var x: CGFloat = 20
+            let y = 20 + rowH * CGFloat(rows.count - 1 - r)
+            for (c, cell) in row.enumerated() {
+                NSBezierPath(rect: NSRect(x: x, y: y, width: widths[c], height: rowH)).stroke()
+                let s = NSAttributedString(string: cell, attributes: font)
+                let w = s.size().width
+                s.draw(at: NSPoint(x: c == 0 ? x + 12 : x + widths[c] - 12 - w, y: y + 14))
+                x += widths[c]
+            }
+        }
+    }
+    // Two columns of prose: each column's lines must come before the next column's.
+    let left = ["Первая колонка начинается здесь", "и продолжается второй строкой,", "потом третьей строкой текста", "и заканчивается здесь."]
+    let right = ["The second column starts here", "and goes on with another line,", "then a third line of plain text", "and ends right here."]
+    let columns = picture(CGSize(width: 1200, height: 320)) {
+        for (n, (a, b)) in zip(left, right).enumerated() {
+            let y = CGFloat(320 - 60 - n * 56)
+            NSAttributedString(string: a, attributes: font).draw(at: NSPoint(x: 30, y: y))
+            NSAttributedString(string: b, attributes: font).draw(at: NSPoint(x: 640, y: y))
+        }
+    }
+    let sem = DispatchSemaphore(value: 0)
+    Task.detached {
+        func flat(_ s: String) -> String { s.filter { !$0.isWhitespace } }
+        let got = ((try? await textFor(table)) ?? "").split(separator: "\n").map(String.init)
+        check(got.count == rows.count, "table: one line per row (\(got.count) of \(rows.count))")
+        for (row, line) in zip(rows, got) {
+            let cells = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+            let near = cells.count == row.count && zip(row, cells).allSatisfy { distance(Array(flat($0)), Array(flat($1))) <= 1 }
+            check(near, "table row \(row[0]): \(row.count) cells in order (\(line.replacingOccurrences(of: "\t", with: " ⇥ ")))")
+        }
+        let text = (try? await textFor(columns)) ?? ""
+        let starts = (left + right).compactMap { text.range(of: $0.split(separator: " ").prefix(3).joined(separator: " "))?.lowerBound }
+        check(starts.count == left.count + right.count && zip(starts, starts.dropFirst()).allSatisfy { $0 < $1 },
+              "two columns: the left column whole, then the right (\(text.replacingOccurrences(of: "\n", with: " / ")))")
+        // Plain text: the same lines as Vision's own order, no tabs.
+        let plain = card(cardText, points: 16)
+        let ordered = (try? await recognizeBest(plain)) ?? [], vision = (try? await recognizeBest(plain, structure: false)) ?? []
+        check(ordered == vision && !ordered.joined().contains("\t"), "plain text: unchanged (\(ordered.count) lines)")
+        sem.signal()
+    }
+    sem.wait()
+
 case "parse":
     // pixlift-cli key's shortcut parser: the symbols title() prints and the words, back to the same key.
     MainActor.assumeIsolated {

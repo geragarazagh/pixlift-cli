@@ -362,13 +362,266 @@ func readRetrying(_ image: CGImage) async throws -> [Line] {
     do { return try await read(image) } catch { return try await read(image) }
 }
 
-func recognizeBest(_ image: CGImage) async throws -> [String] {
+/// The text, one line per line read; a table's row is one line with its cells joined by tabs (see «tables and columns»).
+/// `structure` false keeps Vision's own line order (the self-test, which checks the reading alone).
+func recognizeBest(_ image: CGImage, structure: Bool = true) async throws -> [String] {
     let big = upscaled(image, 1.5)
     async let bigLines = readRetrying(big)
     async let plainLines = readRetrying(image)
+    async let found = structure ? await layout(of: image) : nil
     let (a, b) = try await (bigLines, plainLines)
-    if b.count > a.count && Double(alnum(b)) > Double(alnum(a)) * 1.15 { return b.map(\.text) }
-    return try await restoreForeign(try await withTiles(a, of: image), in: big)
+    let doc = await found, aspect = CGFloat(image.width) / CGFloat(image.height)
+    if b.count > a.count && Double(alnum(b)) > Double(alnum(a)) * 1.15 {
+        let pieces = split(b, by: doc, aspect: aspect)
+        return arrange(pieces.map(\.line), pieces.map(\.slot), pieces.map(\.line.text), by: doc)
+    }
+    let pieces = split(try await withTiles(a, of: image), by: doc, aspect: aspect)
+    return arrange(pieces.map(\.line), pieces.map(\.slot), try await restoreForeign(pieces.map(\.line), in: big), by: doc)
+}
+
+// MARK: tables and columns
+
+// Vision's line reader gives the lines of a table as a pile of cells (a cell that wraps splits its row), and a label and
+// its value a little apart ("Memory    36 GB", a receipt's item and price) as separate lines, often far apart. Vision's
+// document reader (macOS 26) knows tables, their rows, columns and merged cells, and which text is a paragraph of
+// its own, but reads characters worse (⌥⌘6 as "1266", "City[a]" as "Cityla]", empty cells where the line reader
+// reads the text) and its reading order is worse outside tables (a receipt's prices after all its items); measured
+// 2026-12-13 on 23 pictures, ~/.local/share/side-1213/pixtables. So only its geometry is used, on the lines read
+// above: a table comes out row by row, cells joined by tabs, where its first line was; a row of one-line paragraphs
+// side by side (label and value, item and price) is one line joined by tabs; everything else keeps Vision's order,
+// which already reads columns of prose one after the other. With no document reading (macOS 13-15, a failure, a
+// stall) the text is exactly as before.
+
+/// The document's structure, geometry only. Boxes are normalized, origin at the bottom left, as Line's.
+struct Layout: Sendable, Codable {
+    struct Span: Sendable, Codable { var rows: ClosedRange<Int>; var columns: ClosedRange<Int>; var text: String }
+    struct Table: Sendable, Codable {
+        var box: CGRect
+        var rows: [ClosedRange<CGFloat>?]      // y extent of each row's text, top row first
+        var columns: [ClosedRange<CGFloat>?]   // x extent of each column's text
+        var cells: [Span]
+    }
+    var tables: [Table]
+    var paragraphs: [CGRect]                   // outside the tables
+}
+
+func layout(of image: CGImage) async -> Layout? {
+    guard #available(macOS 26, *) else { return nil }
+    let limit = visionLimit
+    // The same guards as read(): two Vision requests at a time, abandoned when it stalls.
+    return await withCheckedContinuation { (c: CheckedContinuation<Layout?, Never>) in
+        let once = Once()
+        Task.detached {
+            await gate.enter()
+            var r = RecognizeDocumentsRequest()
+            r.textRecognitionOptions.minimumTextHeightFraction = 0
+            r.textRecognitionOptions.automaticallyDetectLanguage = true
+            r.barcodeDetectionOptions.enabled = false
+            let docs = try? await r.perform(on: image)
+            Task { await gate.leave() }
+            if once.first() { c.resume(returning: docs.flatMap { layout(from: $0.map(\.document)) }) }
+        }
+        Task.detached {
+            try? await Task.sleep(nanoseconds: limit * 1_000_000_000)
+            if once.first() { c.resume(returning: nil) }
+        }
+    }
+}
+
+@available(macOS 26, *)
+func layout(from docs: [DocumentObservation.Container]) -> Layout? {
+    var out = Layout(tables: [], paragraphs: [])
+    for doc in docs {
+        for t in doc.tables {
+            // A merged cell is listed once, in its first row.
+            var seen = Set<[Int]>()
+            let cells = t.rows.flatMap { $0 }.filter { seen.insert([$0.rowRange.lowerBound, $0.rowRange.upperBound, $0.columnRange.lowerBound, $0.columnRange.upperBound]).inserted }
+            guard let nr = cells.map(\.rowRange.upperBound).max(), let nc = cells.map(\.columnRange.upperBound).max() else { continue }
+            var rows = [ClosedRange<CGFloat>?](repeating: nil, count: nr + 1), cols = [ClosedRange<CGFloat>?](repeating: nil, count: nc + 1)
+            func widen(_ r: ClosedRange<CGFloat>?, _ lo: CGFloat, _ hi: CGFloat) -> ClosedRange<CGFloat> { r.map { min($0.lowerBound, lo)...max($0.upperBound, hi) } ?? lo...hi }
+            // Extents come from cells of one row or column, so a merged header does not stretch its neighbours.
+            for cell in cells where !cell.content.text.transcript.isEmpty {
+                let b = cell.content.text.boundingRegion.boundingBox.cgRect
+                guard b.width > 0, b.height > 0 else { continue }
+                if cell.rowRange.count == 1 { rows[cell.rowRange.lowerBound] = widen(rows[cell.rowRange.lowerBound], b.minY, b.maxY) }
+                if cell.columnRange.count == 1 { cols[cell.columnRange.lowerBound] = widen(cols[cell.columnRange.lowerBound], b.minX, b.maxX) }
+            }
+            out.tables.append(.init(box: t.boundingRegion.boundingBox.cgRect, rows: rows, columns: cols,
+                                    cells: cells.map { .init(rows: $0.rowRange, columns: $0.columnRange,
+                                                             text: $0.content.text.transcript.replacingOccurrences(of: "\n", with: " ")) }))
+        }
+    }
+    for doc in docs {
+        for p in doc.paragraphs {
+            let b = p.boundingRegion.boundingBox.cgRect
+            if !out.tables.contains(where: { $0.box.contains(CGPoint(x: b.midX, y: b.midY)) }) { out.paragraphs.append(b) }
+        }
+    }
+    return out.paragraphs.isEmpty && out.tables.isEmpty ? nil : out
+}
+
+/// Where a piece of a line goes: a table's cell, or the paragraph outside tables that holds it, or nowhere known.
+enum Slot: Hashable { case cell(table: Int, row: Int, column: Int), paragraph(Int) }
+
+func gap(_ v: CGFloat, _ r: ClosedRange<CGFloat>) -> CGFloat { v < r.lowerBound ? r.lowerBound - v : v > r.upperBound ? v - r.upperBound : 0 }
+
+func slot(of box: CGRect, in doc: Layout) -> Slot? {
+    let p = CGPoint(x: box.midX, y: box.midY)
+    for (n, t) in doc.tables.enumerated() where t.box.contains(p) {
+        func nearest(_ v: CGFloat, _ spans: [ClosedRange<CGFloat>?]) -> Int? {
+            spans.enumerated().compactMap { n, s in s.map { (n, gap(v, $0)) } }.min { $0.1 < $1.1 }?.0
+        }
+        guard let row = nearest(p.y, t.rows), let column = nearest(p.x, t.columns) else { continue }
+        // Text under a merged cell belongs to the cell.
+        let cell = t.cells.first { $0.rows.contains(row) && $0.columns.contains(column) }
+        return .cell(table: n, row: cell?.rows.lowerBound ?? row, column: cell?.columns.lowerBound ?? column)
+    }
+    return doc.paragraphs.indices.first { doc.paragraphs[$0].contains(p) }.map(Slot.paragraph)
+}
+
+func sameTable(_ a: Slot?, _ b: Slot?) -> Bool {
+    if case .cell(let t, _, _)? = a, case .cell(t, _, _)? = b { return true }
+    return false
+}
+
+/// A run of prose rather than a cell's value: four words or more, at least half of them letters. Two such pieces side by side are
+/// two columns of text (a page in columns, which the document reader also takes for one-line paragraphs or a table),
+/// never one row: they are not joined.
+func prose(_ s: String) -> Bool {
+    let chars = s.filter { !$0.isWhitespace }
+    return s.split(separator: " ").count >= 4 && Double(chars.filter(\.isLetter).count) >= Double(chars.count) * 0.5
+}
+
+/// Letters and digits only, lowercased: what two readings of the same text share.
+func bare(_ s: String) -> String { String(s.lowercased().filter { $0.isLetter || $0.isNumber }) }
+
+/// Lines cut where they cross a table's cells or paragraphs, each piece with its slot. In a table a line is cut where
+/// its words go from one cell to another (Vision's word boxes in a line read across a cell gap spread over the gap, so
+/// the gap itself cannot be measured there), unless a word lies across the border between the two columns. Outside tables a line is cut where its words leave one paragraph for another
+/// across a real gap, half the line's height or more (a word space is about a quarter), so justified prose never
+/// splits. `aspect` is the picture's width over its height.
+func split(_ lines: [Line], by doc: Layout?, aspect: CGFloat) -> [(line: Line, slot: Slot?)] {
+    guard let doc else { return lines.map { ($0, nil) } }
+    return lines.flatMap { line -> [(line: Line, slot: Slot?)] in
+        var groups: [(slot: Slot?, range: Range<String.Index>, right: CGFloat?)] = []
+        var i = line.text.startIndex
+        while i < line.text.endIndex {
+            guard !line.text[i].isWhitespace else { i = line.text.index(after: i); continue }
+            let from = i
+            while i < line.text.endIndex, !line.text[i].isWhitespace { i = line.text.index(after: i) }
+            // A word Vision gave no box stays with the word before it.
+            let box = line.boxOf(from..<i), s = box.flatMap { slot(of: $0, in: doc) }
+            if let last = groups.last, let box, let right = last.right, last.slot != s, s != nil,
+               sameTable(last.slot, s) || (box.minX - right) * aspect >= line.box.height * 0.5 {
+                groups.append((s, from..<i, box.maxX))
+            } else if let last = groups.last {
+                groups[groups.count - 1] = (last.slot ?? s, last.range.lowerBound..<i, box?.maxX ?? last.right)
+            } else {
+                groups.append((s, from..<i, box?.maxX))
+            }
+        }
+        guard groups.count > 1 else { return [(line, groups.first?.slot ?? slot(of: line.box, in: doc))] }
+        // Text that runs across a column border (a word with a quarter or more on each side) is one cell's text that
+        // the document reader cut, as an address in a receipt's header: it stays whole, in the cell where it starts.
+        if case .cell(let t, _, _)? = groups[0].slot, groups.allSatisfy({ sameTable($0.slot, groups[0].slot) }) {
+            let columns = doc.tables[t].columns
+            let borders = zip(groups, groups.dropFirst()).compactMap { a, b -> CGFloat? in
+                guard case .cell(_, _, let l)? = a.slot, case .cell(_, _, let r)? = b.slot, l != r,
+                      let left = columns[min(l, r)], let right = columns[max(l, r)] else { return nil }
+                return (left.upperBound + right.lowerBound) / 2
+            }
+            let across = words(of: line).compactMap(\.box).contains { w in
+                borders.contains { w.minX + w.width / 4 <= $0 && $0 <= w.maxX - w.width / 4 }
+            }
+            if across { return [(line, groups[0].slot)] }
+        }
+        return groups.map { g in
+            let text = String(line.text[g.range])
+            // Ranges in the piece map back to the line by character offsets.
+            func back(_ r: Range<String.Index>) -> Range<String.Index>? {
+                let a = text.distance(from: text.startIndex, to: r.lowerBound), n = text.distance(from: r.lowerBound, to: r.upperBound)
+                guard let lo = line.text.index(g.range.lowerBound, offsetBy: a, limitedBy: g.range.upperBound),
+                      let hi = line.text.index(lo, offsetBy: n, limitedBy: g.range.upperBound) else { return nil }
+                return lo..<hi
+            }
+            return (Line(text: text, box: line.boxOf(g.range) ?? line.box, boxOf: { back($0).flatMap(line.boxOf) }), g.slot)
+        }
+    }
+}
+
+/// The pieces' texts in Vision's order, except: a table comes out whole where its first piece was, row by row, the
+/// pieces of one cell joined by spaces and the cells by tabs (an empty cell keeps its tab, so the columns stay in
+/// place when the row is pasted into a spreadsheet); and one-line paragraphs side by side on one row are one line,
+/// left to right, joined by tabs. Lines of prose (paragraphs of several lines) are never joined: two columns of an
+/// article stay one after the other.
+func arrange(_ pieces: [Line], _ slots: [Slot?], _ texts: [String], by doc: Layout?) -> [String] {
+    guard let doc else { return texts }
+    let alone = pieces.indices.map { i -> Bool in
+        guard case .paragraph(let n)? = slots[i] else { return false }
+        return doc.paragraphs[n].height < pieces[i].box.height * 1.6
+    }
+    func apart(_ a: CGRect, _ b: CGRect) -> Bool { a.maxX <= b.minX || b.maxX <= a.minX }
+    func sameRow(_ a: CGRect, _ b: CGRect) -> Bool {
+        let overlap = min(a.maxY, b.maxY) - max(a.minY, b.minY)
+        return overlap >= min(a.height, b.height) * 0.5 && max(a.height, b.height) <= min(a.height, b.height) * 2 && apart(a, b)
+    }
+    var done = Set<Int>(), tables = Set<Int>(), out: [String] = []
+    for i in pieces.indices where !done.contains(i) {
+        if case .cell(let t, _, _)? = slots[i] {
+            guard tables.insert(t).inserted else { continue }
+            out += rows(of: t, doc.tables[t], pieces, slots, texts, apart: apart)
+            for j in pieces.indices { if case .cell(t, _, _)? = slots[j] { done.insert(j) } }
+            continue
+        }
+        var row = [i]
+        if alone[i] {
+            row += pieces.indices.filter { $0 != i && !done.contains($0) && alone[$0] && sameRow(pieces[i].box, pieces[$0].box) }
+            if row.filter({ prose(texts[$0]) }).count > 1 { row = [i] }
+        }
+        row.forEach { done.insert($0) }
+        out.append(row.sorted { pieces[$0].box.minX < pieces[$1].box.minX }.map { texts[$0] }.joined(separator: "\t"))
+    }
+    return out
+}
+
+/// One table's rows. Pieces that the document reader put in one cell merged over several columns but that Vision read
+/// apart, side by side (an item and its price), go to their own columns. A cell the line reader found nothing in
+/// takes the document reader's text, unless that text is already in the row (a quantity read together with a price).
+func rows(of t: Int, _ table: Layout.Table, _ pieces: [Line], _ slots: [Slot?], _ texts: [String], apart: (CGRect, CGRect) -> Bool) -> [String] {
+    func column(_ x: CGFloat) -> Int? {
+        table.columns.enumerated().compactMap { n, s in s.map { (n, gap(x, $0)) } }.min { $0.1 < $1.1 }?.0
+    }
+    var grid: [[String]] = []
+    for row in table.rows.indices {
+        var fields = [[String]](repeating: [], count: table.columns.count)
+        for (j, s) in slots.enumerated() {
+            guard case .cell(t, row, var c)? = s else { continue }
+            let merged = table.cells.first { $0.rows.lowerBound == row && $0.columns.lowerBound == c }.map { $0.columns.count > 1 } ?? false
+            if merged, pieces.indices.contains(where: { k in k != j && slots[k] == s && apart(pieces[k].box, pieces[j].box) }),
+               let own = column(pieces[j].box.midX) { c = own }
+            fields[c].append(texts[j])
+        }
+        let have = bare(fields.joined().joined())
+        for cell in table.cells where cell.rows.lowerBound == row && fields[cell.columns.lowerBound].isEmpty {
+            let text = cell.text.trimmingCharacters(in: .whitespaces)
+            if !bare(text).isEmpty && !have.contains(bare(text)) { fields[cell.columns.lowerBound] = [text] }
+        }
+        grid.append(fields.map { $0.joined(separator: " ") })
+    }
+    // A column empty in every row says nothing and is left out. With one column left, or with prose side by side in
+    // most rows, it is no table (plain text or a page in columns that the document reader took for one): its lines
+    // come out as Vision read them, as before.
+    let used = table.columns.indices.filter { c in grid.contains { !$0[c].isEmpty } }
+    let rowsOfProse = grid.filter { $0.filter(prose).count > 1 }.count, rowsOfCells = grid.filter { $0.filter { !$0.isEmpty }.count > 1 }.count
+    if used.count < 2 || rowsOfProse * 2 > rowsOfCells {
+        return slots.indices.filter { if case .cell(t, _, _)? = slots[$0] { return true }; return false }.map { texts[$0] }
+    }
+    var out: [String] = []
+    for fields in grid {
+        let line = used.map { fields[$0] }.joined(separator: "\t").replacingOccurrences(of: "\t+$", with: "", options: .regularExpression)
+        if !line.trimmingCharacters(in: .whitespaces).isEmpty { out.append(line) }
+    }
+    return out
 }
 
 func barcodes(_ image: CGImage) async -> [String] {
@@ -426,7 +679,8 @@ func clean(_ line: String) -> String {
     out += fixWord(line[start...])
     out = fixLoneLetters(out)
     if out.contains(where: isCyr) { out = out.replacingOccurrences(of: "Nº", with: "№").replacingOccurrences(of: "N°", with: "№") }
-    return out.trimmingCharacters(in: .whitespaces)
+    // Spaces only: a table row may start with the tab of an empty first cell.
+    return out.trimmingCharacters(in: CharacterSet(charactersIn: " "))
 }
 
 // Text the person can see wins: a barcode's payload is copied only when the area holds no text, so a faint QR code
@@ -485,7 +739,7 @@ func selfTest() async -> String? {
         let want = Array(text.replacingOccurrences(of: "\n", with: " "))
         let count = text.split(separator: "\n").count
         do {
-            let got = try await recognizeBest(img)
+            let got = try await recognizeBest(img, structure: false)
             let text = Array(got.joined(separator: " "))
             let errors = distance(want, text)
             if got.count != count || errors > want.count / 20 {
@@ -530,6 +784,8 @@ actor Engine {
                 failure = nil; break
             }
         }
+        // The document reader compiles its own model on first use (tables and columns); now, not on the first copy.
+        _ = await layout(of: card(cardText, points: 13))
         ready = true
         visionLimit = 20
     }

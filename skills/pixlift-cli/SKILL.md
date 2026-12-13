@@ -39,7 +39,7 @@ The first capture asks for Screen Recording (macOS's own question), the first re
 - `pixlift-cli login [on|off]`: Open at Login. If macOS asks for approval, the user turns Pixlift on in System Settings > General > Login Items & Extensions.
 - `pixlift-cli start` / `stop`: start in the background / quit (a running recording is finished and saved first).
 - `pixlift-cli update`: check for an update now; a found one installs and Pixlift restarts by itself. While a recording runs, it says the update is downloaded and returns at once; the install waits for the recording to end. It also checks daily on its own.
-- `pixlift-cli ocr FILE...`: text (or a QR payload) from image files. Needs no permission.
+- `pixlift-cli ocr FILE...`: text (or a QR payload) from image files. Needs no permission. One line per line of text; on macOS 26 and later a table comes out one row per line with its cells separated by tabs (an empty cell keeps its tab), and a label and its value side by side (a receipt's item and price) are one line joined by a tab.
 - `pixlift-cli screenshot [-o FILE] [--display N]`: a full-screen PNG; prints its path. Needs Screen Recording for the terminal.
 - `pixlift-cli color X Y`: the sRGB `#RRGGBB` of a screen point. Needs Screen Recording for the terminal.
 - `pixlift-cli --version`, `--help`. Unknown flags exit 1.
