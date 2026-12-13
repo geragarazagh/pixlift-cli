@@ -488,6 +488,13 @@ case "qr":
 case "tables":
     // Copy Text keeps a table's rows (cells joined by tabs, in order) and a page's columns (one column after the other);
     // plain text comes out as before. The document reader that knows tables exists from macOS 26.
+    // First the rules that decide a row, on their own (review 2026-12-13): a lone letter in a later cell, prose in a
+    // script without spaces, a cell's words matched whole ("1" is not inside "1039") and a cell of signs as a word.
+    check(fixLoneLetters("Товар\tc доставкой") == "Товар\tс доставкой", "lone letter at the start of a later cell")
+    check(prose("光学字符识别是指对文本资料的图像文件") && !prose("2 780,00"), "prose: a run of Chinese is prose, a price is not")
+    check(minus(keys("1"), keys("2 Москва 1039")) == ["1"] && minus(keys(">="), keys("greater than or equal")) == [">="]
+          && minus(keys("Сумарний приріст/зменшення населеня"), keys("Сумарний приріст/зменшення населення")).isEmpty,
+          "cell words: whole words, signs count, one slip in a long word is the same word")
     guard #available(macOS 26, *) else { print("SKIP tables: macOS 26 or later"); break }
     func picture(_ size: CGSize, _ draw: () -> Void) -> CGImage {
         let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width), pixelsHigh: Int(size.height), bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
