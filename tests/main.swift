@@ -181,6 +181,56 @@ case "sweep":
     pb.releaseGlobally()
     dropDefaults()
 
+case "leftovers":
+    // Recovery takes only plain files of this user whose recording process is gone (security pass 2026-12-14). Files
+    // named with this test's own pid or a live child's, so Pixlift running on this Mac leaves them alone.
+    let tmp = FileManager.default.temporaryDirectory
+    let sleeper = Process(); sleeper.executableURL = URL(fileURLWithPath: "/bin/sleep"); sleeper.arguments = ["30"]; try! sleeper.run()
+    let live = tmp.appendingPathComponent("\(MovieFile.prefix)\(sleeper.processIdentifier)-\(UUID().uuidString).mov")
+    let link = tmp.appendingPathComponent("\(MovieFile.prefix)\(getpid())-\(UUID().uuidString).mov")
+    let mine = tmp.appendingPathComponent("\(MovieFile.prefix)\(getpid())-\(UUID().uuidString).mov")
+    let target = URL(fileURLWithPath: args[2]).appendingPathComponent("private.mov")
+    FileManager.default.createFile(atPath: target.path, contents: Data([1]))
+    FileManager.default.createFile(atPath: live.path, contents: Data([1]))
+    FileManager.default.createFile(atPath: mine.path, contents: Data([1]))
+    try! FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+    let found = Set(MovieFile.leftovers().map(\.lastPathComponent))
+    check(!found.contains(live.lastPathComponent), "a movie of a running Pixlift is not a leftover")
+    check(!found.contains(link.lastPathComponent), "a link planted in the temporary folder is not a leftover")
+    check(found.contains(mine.lastPathComponent), "a plain movie whose process is gone is a leftover")
+    check(MovieFile.temporary().lastPathComponent.hasPrefix("\(MovieFile.prefix)\(getpid())-"), "a new movie is named with its process id")
+    sleeper.terminate(); sleeper.waitUntilExit()
+    check(Set(MovieFile.leftovers().map(\.lastPathComponent)).contains(live.lastPathComponent), "its process gone, the movie is a leftover")
+    for u in [live, link, mine] { try? FileManager.default.removeItem(at: u) }
+
+case "socket":
+    // A command written a moment after the connection is still answered (accept() passed O_NONBLOCK on, and a late
+    // command read as EAGAIN went unanswered). This binary is not signed by a team, so start is taken here; the
+    // refusal of an unsigned client is checked on the signed app in a test machine.
+    let path = "/tmp/pxs-\(getpid()).sock"
+    nonisolated(unsafe) var got: [String] = []
+    let server = ControlServer(socketURL: URL(fileURLWithPath: path)) { got.append($0) }
+    server.start(); usleep(300_000)
+    func ask(_ cmd: String, delay: useconds_t) -> String {
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        var addr = sockaddr_un(); addr.sun_family = sa_family_t(AF_UNIX)
+        withUnsafeMutablePointer(to: &addr.sun_path) { $0.withMemoryRebound(to: CChar.self, capacity: 104) { _ = strcpy($0, path) } }
+        _ = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
+        usleep(delay)
+        _ = cmd.withCString { write(fd, $0, strlen($0)) }
+        var buf = [UInt8](repeating: 0, count: 32)
+        var tv = timeval(tv_sec: 2, tv_usec: 0); setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        let n = read(fd, &buf, buf.count); close(fd)
+        return n > 0 ? String(decoding: buf.prefix(n), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) : "(none)"
+    }
+    check(ask("state", delay: 0) == "idle", "state at once")
+    check(ask("state", delay: 300_000) == "idle", "state written 0.3 s after the connection: answered")
+    check(ask("stop", delay: 200_000) == "ok", "stop: answered")
+    check(ask("start", delay: 0) == "ok" && ownTeam == nil, "start from the user's own process when Pixlift has no team")
+    usleep(200_000)
+    check(got == ["stop", "start"], "commands passed on: \(got)")
+    server.stop()
+
 case "fallback":
     // args: a scratch folder, a picture. A folder that refuses the file (made read-only: what permission denied, a full
     // disk or a read-only volume look like to moveItem) falls back to the Desktop, then to the clipboard; nothing is lost.

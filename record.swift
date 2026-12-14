@@ -22,9 +22,18 @@ import AVFoundation
 enum MovieFile {
     static let prefix = "pixlift-"
 
-    /// A new temporary movie for a recording.
+    /// A new temporary movie for a recording, named with this process's id so that another Pixlift starting meanwhile
+    /// (open -n, a test copy) leaves a live recording alone (security pass 2026-12-14: it converted and deleted it).
     static func temporary() -> URL {
-        FileManager.default.temporaryDirectory.appendingPathComponent("\(prefix)\(UUID().uuidString).mov")
+        FileManager.default.temporaryDirectory.appendingPathComponent("\(prefix)\(getpid())-\(UUID().uuidString).mov")
+    }
+
+    /// The process a temporary movie belongs to is still running: its recording is not a leftover. Names without an
+    /// id (before 2026-12-14) count as left over.
+    static func ownerAlive(_ url: URL) -> Bool {
+        let rest = url.lastPathComponent.dropFirst(prefix.count)
+        guard let dash = rest.firstIndex(of: "-"), let pid = Int32(rest[..<dash]), pid > 1, pid != getpid() else { return false }
+        return kill(pid, 0) == 0 || errno == EPERM
     }
 
     /// Copies the movie's samples unchanged into an MP4 beside it (no re-encoding: a disk copy's time) with the index at
@@ -58,8 +67,16 @@ enum MovieFile {
     static func leftovers() -> [URL] {
         let dir = FileManager.default.temporaryDirectory
         let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.creationDateKey])) ?? []
-        return files.filter { $0.lastPathComponent.hasPrefix(prefix) && $0.pathExtension == "mov" }
+        // Only a plain file of this user: the temporary folder is shared by every program the user runs, and a planted
+        // link to a movie elsewhere would have Pixlift, with its folder grants, copy that movie out (security pass
+        // 2026-12-14).
+        return files.filter { $0.lastPathComponent.hasPrefix(prefix) && $0.pathExtension == "mov" && plainOwnFile($0) && !ownerAlive($0) }
             .sorted { created($0) < created($1) }
+    }
+
+    static func plainOwnFile(_ url: URL) -> Bool {
+        var st = stat()
+        return lstat(url.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG && st.st_uid == getuid()
     }
 
     static func created(_ url: URL) -> Date {

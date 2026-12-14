@@ -1,11 +1,46 @@
 // Local Unix domain socket and state broadcast so external helpers (e.g. a menu bar control)
 // can query and toggle Pixlift's screen recording without duplicating capture streams.
 // Socket lives in ~/Library/Application Support/Pixlift/control.sock (dir 0700, sock 0600);
-// every connection is checked with getpeereid() against the current UID so sandboxed apps
-// and other users cannot reach or trigger recording.
+// every connection is checked with getpeereid() against the current UID, so other users cannot reach it
+// (a sandboxed app cannot reach the folder at all). A command that starts a recording (start, toggle) is taken
+// only from a program signed by the same developer team as this Pixlift: any process of the user could otherwise
+// record the screen and microphone under Pixlift's grants, which macOS asks the person for app by app (security
+// pass 2026-12-14). state and stop stay open to every process of the user.
 
 import Foundation
 import Darwin
+import Security
+
+/// Whether the process at the other end of a Unix socket is signed by this app's own team (its Developer ID): the
+/// peer's audit token, then its code checked against «anchor apple generic and certificate leaf[subject.OU] = TEAM».
+/// A build of Pixlift with no team (ad hoc, a local build from source) has no team to match and takes the user's
+/// own processes, as before.
+func peerSignedByOurTeam(_ fd: Int32) -> Bool {
+    guard let team = ownTeam else { return true }
+    var token = audit_token_t()
+    var len = socklen_t(MemoryLayout<audit_token_t>.size)
+    guard getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &len) == 0 else { return false }
+    let data = withUnsafeBytes(of: &token) { Data($0) }
+    var code: SecCode?
+    guard SecCodeCopyGuestWithAttributes(nil, [kSecGuestAttributeAudit: data] as CFDictionary, [], &code) == errSecSuccess,
+          let code else { return false }
+    var req: SecRequirement?
+    guard SecRequirementCreateWithString("anchor apple generic and certificate leaf[subject.OU] = \"\(team)\"" as CFString,
+                                         [], &req) == errSecSuccess, let req else { return false }
+    return SecCodeCheckValidity(code, [], req) == errSecSuccess
+}
+
+/// The team that signed this running Pixlift, nil when none did.
+let ownTeam: String? = {
+    var me: SecCode?
+    guard SecCodeCopySelf([], &me) == errSecSuccess, let me else { return nil }
+    var st: SecStaticCode?
+    guard SecCodeCopyStaticCode(me, [], &st) == errSecSuccess, let st else { return nil }
+    var info: CFDictionary?
+    guard SecCodeCopySigningInformation(st, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
+          let d = info as? [String: Any] else { return nil }
+    return d[kSecCodeInfoTeamIdentifier as String] as? String
+}()
 
 enum RecordingIPC {
     static let stateChangedNotification = Notification.Name("com.geragaraza.pixlift.recordingStateChanged")
@@ -116,6 +151,9 @@ final class ControlServer: @unchecked Sendable {   // all socket and state field
         var uid: uid_t = 0
         var gid: gid_t = 0
         guard getpeereid(fd, &uid, &gid) == 0, uid == getuid() else { return }
+        // accept() hands on the listening socket's O_NONBLOCK on Darwin: a command that had not yet arrived read as
+        // EAGAIN and was dropped with no reply. Blocking, with the 1 s limits below.
+        _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK)
 
         // A client that hangs up before the reply must not take Pixlift down: without this the write raises SIGPIPE,
         // which kills the process (measured 2026-12-09: a test client that closed at once killed Pixlift mid-start).
@@ -134,7 +172,9 @@ final class ControlServer: @unchecked Sendable {   // all socket and state field
         switch cmd {
         case "state":
             reply = active ? "recording\n" : "idle\n"
-        case "toggle", "start", "stop":
+        case "toggle", "start":
+            if peerSignedByOurTeam(fd) { onCommand(cmd); reply = "ok\n" } else { reply = "denied\n" }
+        case "stop":
             onCommand(cmd)
             reply = "ok\n"
         default:
