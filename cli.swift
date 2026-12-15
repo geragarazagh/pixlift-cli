@@ -210,7 +210,8 @@ private func runScreenshot(_ args: [String], usage: String) -> Never {
 }
 
 @MainActor private func runColor(_ args: [String], usage: String) -> Never {
-    guard args.count == 2, let x = Double(args[0]), let y = Double(args[1]) else { pixFail(usage) }
+    // Finite and in Int's range: Int(x) below traps on «nan», «inf» or «1e300», which Double() accepts.
+    guard args.count == 2, let x = Double(args[0]), let y = Double(args[1]), abs(x) < 1e9, abs(y) < 1e9 else { pixFail(usage) }
     guard CGPreflightScreenCaptureAccess() else {
         pixFail("No Screen Recording permission for the terminal running \(pixliftCliName).")
     }
