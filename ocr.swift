@@ -868,8 +868,17 @@ func captureSelection() async -> CGImage? {
 actor Engine {
     var ready = false
     var failure: String?
+    // One warm-up, however many ask: the actor is free at every await inside it, so a hot key pressed during the
+    // launch's warm-up found ready false and ran a second self-test beside the first (the model cache it may remove
+    // being compiled by the other), and the press waited for both. OCR.app's 942560c.
+    private var warming: Task<Void, Never>?
 
     func warmUp() async {
+        if warming == nil { warming = Task { await self.warmUpOnce() } }
+        await warming?.value
+    }
+
+    private func warmUpOnce() async {
         for attempt in 1...3 {
             if let problem = await selfTest() {
                 failure = "Self-test failed (attempt \(attempt) of 3), model cache rebuilt.\n\(problem)"
