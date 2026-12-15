@@ -72,11 +72,13 @@ actor Gate {
             Task { try? await Task.sleep(nanoseconds: 15_000_000_000); self.expire() }
         }
     }
+    // One let in past a full gate (expire) takes a slot too, so `free` goes below 0 and its leave() gives back only
+    // what it took; before, each expiry added a slot for good and the gate widened past two with every slow model.
     func leave() {
-        if waiting.isEmpty { free += 1 } else { waiting.removeFirst().resume() }
+        if waiting.isEmpty || free < 0 { free += 1 } else { waiting.removeFirst().resume() }
     }
     private func expire() {
-        if !waiting.isEmpty { waiting.removeFirst().resume() }
+        if !waiting.isEmpty { free -= 1; waiting.removeFirst().resume() }
     }
 }
 let gate = Gate()
