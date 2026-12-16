@@ -2,7 +2,7 @@
 
 # Pixlift CLI
 
-Screen capture for Mac without a window, set from the command line by a person or an agent: screenshots, recordings, text and color, saved, copied or both.
+Screen capture for Mac without a window, set from the command line by a person or an agent: screenshots and recordings, saved or copied; text and color, copied.
 
 Apple silicon.
 
