@@ -19,7 +19,7 @@ Pixlift with no window: screenshots, screen recording, OCR and colour from the s
 ## Build & Test
 
 - `./build` — ad-hoc signed `Pixlift.app` (`-target arm64-apple-macos13.0`, LSUIElement). Command Line Tools alone are enough (`iconutil` fallback); full Xcode for `Assets.car` (required when `SIGN_ID` is set). `VERSION=… FEED=… ./build` only for a local update test.
-- `./test docs/icon.png` — names, clipboard, destinations, sweep, fallback, audio mix, QR, shortcut parsing. The two clipboard file-URL checks fail on macOS 27 (inherited, they stop the script); run the later groups one by one with `$TMPDIR/pixlift-tests <group> …`.
+- `./test docs/icon.png` — names, clipboard, destinations, sweep, fallback, audio mix, QR, tables, shortcut parsing. The two clipboard file-URL checks fail on macOS 27 (inherited, they stop the script); run the later groups one by one with `$TMPDIR/pixlift-tests <group> …`.
 - Release: `~/.local/share/signing/release .` (Developer ID, notarised DMG, `appcast.xml` for `releases/latest/download/appcast.xml` of this repo).
 
 ## Invariants
