@@ -127,8 +127,9 @@ struct Delivery {
 /// instead; if the Desktop refuses it too, the capture goes to the clipboard, whatever the Clipboard switch says, and
 /// the alert says where it went. A screenshot that is only copied goes as the picture and its file is deleted; a
 /// recording that is only copied stays a file in the clipboard folder (ClipboardFiles). Throws only when even that fails.
+/// `refused`: the picked folder's disk has already refused the file (MovieFile.bring), so it is not tried again.
 func deliverCapture(_ temp: URL, _ kind: Kind, date: Date, ext: String, settings: Destinations, desk: URL = desktop,
-                               clipboard: Clipboard, files: ClipboardFiles) throws -> Delivery {
+                               clipboard: Clipboard, files: ClipboardFiles, refused: Error? = nil) throws -> Delivery {
     var out = Delivery()
     let copy = settings.get(kind).clipboard
     let notSaved = kind == .shot ? L("The screenshot was not saved") : L("The recording was not saved")
@@ -154,6 +155,7 @@ func deliverCapture(_ temp: URL, _ kind: Kind, date: Date, ext: String, settings
     if let missing { failures.append("\(missing): \(L("not found"))") }
     var saved: URL?
     do {
+        if let refused { throw refused }
         saved = try deliver(temp, to: target, date: date, ext: ext)
     } catch {
         failures.append("\(target.path): \(error.localizedDescription)")

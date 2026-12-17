@@ -267,8 +267,8 @@ enum Action: CaseIterable {
 
     /// Saves and copies a finished capture as its kind's settings say (deliverCapture in destinations.swift: a folder
     /// that is gone or refuses the file falls back to the Desktop, then to the clipboard) and says what went wrong.
-    func place(_ temp: URL, _ kind: Kind, date: Date, ext: String) throws {
-        let d = try deliverCapture(temp, kind, date: date, ext: ext, settings: destinations, clipboard: clipboard, files: clipboardFiles)
+    func place(_ temp: URL, _ kind: Kind, date: Date, ext: String, refused: Error? = nil) throws {
+        let d = try deliverCapture(temp, kind, date: date, ext: ext, settings: destinations, clipboard: clipboard, files: clipboardFiles, refused: refused)
         clipboardFiles.sweep()
         if let p = d.problem { report("\(appName): \(p.title)", p.details) }
     }
@@ -359,18 +359,17 @@ enum Action: CaseIterable {
         Task {
             for mov in movies {
                 let date = MovieFile.created(mov)
-                var file = mov, ext = "mov"
-                if let mp4 = try? await MovieFile.mp4(from: mov) {
+                var file = mov, ext = mov.pathExtension
+                if ext == "mov", let mp4 = try? await MovieFile.mp4(from: mov) {
                     file = mp4; ext = "mp4"
-                } else {
-                    let length = (try? await AVURLAsset(url: mov).load(.duration))?.seconds ?? 0
-                    if !(length > 0) {
-                        try? FileManager.default.removeItem(at: mov)
-                        continue
-                    }
+                } else if !(await MovieFile.readable(mov)) {
+                    try? FileManager.default.removeItem(at: mov)
+                    continue
                 }
-                let folder = destinations.folder(.video)?.url ?? desktop
-                let saved = (try? deliver(file, to: folder, date: date, ext: ext)) ?? (try? deliver(file, to: desktop, date: date, ext: ext))
+                var folder = destinations.folder(.video)?.url ?? desktop, near: URL?
+                do { near = try await MovieFile.bring(file, to: folder) } catch { folder = desktop }
+                let saved = (try? deliver(near ?? file, to: folder, date: date, ext: ext)) ?? (try? deliver(file, to: desktop, date: date, ext: ext))
+                if let near { try? FileManager.default.removeItem(at: saved == nil ? near : file) }
                 let note = saved.map { "\(appName): a recording cut short was saved: \($0.path)\n" }
                     ?? "\(appName): a recording cut short could not be saved: \(file.path)\n"
                 FileHandle.standardError.write(Data(note.utf8))
@@ -393,10 +392,31 @@ enum Action: CaseIterable {
                 try? FileManager.default.removeItem(at: recorder.file)
                 return
             }
-            try await recorder.stop()
+            // A recording that failed (a full disk, an encoder fault) is delivered up to its last fragment, and the fault
+            // said after it.
+            var cut: Error?
+            do { try await recorder.stop() } catch {
+                guard await MovieFile.readable(recorder.file) else { throw error }
+                cut = error
+            }
             // Delivered as MP4; a movie that will not convert is delivered as the movie itself rather than lost.
             let mp4 = try? await MovieFile.mp4(from: recorder.file)
-            try place(mp4 ?? recorder.file, .video, date: started, ext: mp4 == nil ? "mov" : "mp4")
+            let file = mp4 ?? recorder.file
+            var near: URL?, refused: Error?
+            if let (folder, _) = destinations.folder(.video) {
+                do { near = try await MovieFile.bring(file, to: folder) } catch { refused = error }
+            }
+            do {
+                try place(near ?? file, .video, date: started, ext: file.pathExtension, refused: refused)
+                if near != nil { try? FileManager.default.removeItem(at: file) }
+            } catch {
+                // No folder, no Desktop, no clipboard took it: it stays where it is, and the next launch tries again
+                // (recoverRecordings).
+                if let near { try? FileManager.default.removeItem(at: near) }
+                if !terminating { report("\(appName): \(L("The recording was not saved"))", "\(error)\n\(file.path)") }
+                return
+            }
+            if let cut, !terminating { report("\(appName): \(L("The recording was cut short"))", "\(cut)") }
         } catch {
             try? FileManager.default.removeItem(at: recorder.file)
             try? FileManager.default.removeItem(at: recorder.file.deletingPathExtension().appendingPathExtension("mp4"))

@@ -51,14 +51,57 @@ func upscaled(_ image: CGImage, _ scale: CGFloat) -> CGImage {
     return ciContext.createCGImage(out, from: out.extent.integral) ?? image
 }
 
-/// The legacy API gets one queue of its own, for the reason below.
-let visionQueue = DispatchQueue(label: "vision")
+/// The legacy API gets one queue of its own, for the reason below. A request that never comes back would hold it, and with
+/// it every request after, until the app is started again: after two minutes (the first one compiles Vision's model, half a
+/// minute on a slow Mac) its caller gets an error, the next one a new queue, and only the stuck thread stays behind.
+final class VisionQueue: @unchecked Sendable {   // everything below is read and written under `lock`
+    static let shared = VisionQueue()
+    private let lock = NSLock()
+    private let limit: Double
+    private var queue = DispatchQueue(label: "vision")
+    private var waiting: [(id: Int, run: () -> Void, fail: (Error) -> Void)] = []
+    private var current: Int?
+    private var last = 0
+    init(limit: Double = 120) { self.limit = limit }
 
-func onVisionQueue<T>(_ work: @escaping () throws -> T) async throws -> T {
-    try await withCheckedThrowingContinuation { c in
-        visionQueue.async { c.resume(with: Result { try work() }) }
+    func run<T>(_ work: @escaping () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { c in
+            lock.lock()
+            last += 1
+            let id = last
+            waiting.append((id, { let r = Result { try work() }; if self.ended(id) { c.resume(with: r) } }, { c.resume(throwing: $0) }))
+            lock.unlock()
+            next()
+        }
+    }
+
+    private func next() {
+        lock.lock(); defer { lock.unlock() }
+        guard current == nil, !waiting.isEmpty else { return }
+        let job = waiting.removeFirst()
+        current = job.id
+        queue.async(execute: job.run)
+        DispatchQueue.global().asyncAfter(deadline: .now() + limit) {
+            guard self.ended(job.id, stuck: true) else { return }
+            job.fail(NSError(domain: "Vision", code: 1, userInfo: [NSLocalizedDescriptionKey: "Vision did not answer"]))
+        }
+    }
+
+    /// True for whoever comes first, the request's answer or its time limit; the next request then starts.
+    private func ended(_ id: Int, stuck: Bool = false) -> Bool {
+        lock.lock()
+        let first = current == id
+        if first {
+            current = nil
+            if stuck { queue = DispatchQueue(label: "vision") }
+        }
+        lock.unlock()
+        if first { next() }
+        return first
     }
 }
+
+func onVisionQueue<T>(_ work: @escaping () throws -> T) async throws -> T { try await VisionQueue.shared.run(work) }
 
 /// Vision blocks the thread it runs on. Enough requests at once use up Swift's thread pool, which is as
 /// wide as the Mac has cores, and then all of them hang for good: measured on 4 cores on macOS 13 and

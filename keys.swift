@@ -117,9 +117,12 @@ func takenByMacOS(_ s: Shortcut) -> Bool {
     }
 }
 
-/// The key stored for an action, or its default.
+/// The key stored for an action, or its default; a stored key that is none (a hand-edited or damaged value) gives the
+/// default too: registering it would trap at launch.
 func storedShortcut(_ a: Action, _ d: UserDefaults) -> Shortcut {
-    d.object(forKey: "\(a.id).key") == nil ? a.defaultShortcut : Shortcut(key: d.integer(forKey: "\(a.id).key"), mods: d.integer(forKey: "\(a.id).mods"))
+    guard d.object(forKey: "\(a.id).key") != nil else { return a.defaultShortcut }
+    let s = Shortcut(key: d.integer(forKey: "\(a.id).key"), mods: d.integer(forKey: "\(a.id).mods"))
+    return (0...0x7F).contains(s.key) && s.mods >= 0 && s.mods & ~(cmdKey | optionKey | controlKey | shiftKey) == 0 ? s : a.defaultShortcut
 }
 
 /// Whether macOS takes this key as a hot key: registered for a moment and let go. Used by `pixlift-cli key` before it

@@ -47,30 +47,61 @@ enum MovieFile {
             throw NSError(domain: "Pixlift", code: 5, userInfo: [NSLocalizedDescriptionKey: "The recording could not be read"])
         }
         session.shouldOptimizeForNetworkUse = true
-        if #available(macOS 15, *) {
-            try await session.export(to: out, as: .mp4)
-        } else {
-            session.outputURL = out
-            session.outputFileType = .mp4
-            await session.export()
-            if let e = session.error { throw e }
-            guard session.status == .completed else {
-                throw NSError(domain: "Pixlift", code: 5, userInfo: [NSLocalizedDescriptionKey: "The recording could not be converted"])
+        do {
+            if #available(macOS 15, *) {
+                try await session.export(to: out, as: .mp4)
+            } else {
+                session.outputURL = out
+                session.outputFileType = .mp4
+                await session.export()
+                if let e = session.error { throw e }
+                guard session.status == .completed else {
+                    throw NSError(domain: "Pixlift", code: 5, userInfo: [NSLocalizedDescriptionKey: "The recording could not be converted"])
+                }
             }
+        } catch {
+            try? FileManager.default.removeItem(at: out)   // the half of it written (a full disk); the movie stays
+            throw error
         }
         try? FileManager.default.removeItem(at: mov)
         return out
     }
 
-    /// Movies left in the temporary folder by a recording that never finished (Pixlift crashed or was killed), oldest
-    /// first. Only called at launch, when no recording of this app runs.
+    /// Something plays in the file: a movie cut short (a failed writer, a crash) does up to its last fragment.
+    static func readable(_ url: URL) async -> Bool {
+        ((try? await AVURLAsset(url: url).load(.duration))?.seconds ?? 0) > 0
+    }
+
+    /// A recording bound for another disk is copied there off the main thread, under a hidden name in the folder it goes
+    /// to, so that the move by its own name is instant: the move itself copied on the main thread, and a long recording
+    /// froze the app for minutes. Nil when the folder is on the file's own disk; throws when the disk refuses the copy.
+    static func bring(_ file: URL, to folder: URL) async throws -> URL? {
+        try await Task.detached(priority: .userInitiated) {
+            func disk(_ u: URL) -> NSObject? { (try? u.resourceValues(forKeys: [.volumeIdentifierKey]))?.volumeIdentifier as? NSObject }
+            guard let from = disk(file), let to = disk(folder), !from.isEqual(to) else { return nil }
+            let near = folder.appendingPathComponent("." + file.lastPathComponent)
+            do { try FileManager.default.copyItem(at: file, to: near) } catch {
+                try? FileManager.default.removeItem(at: near)
+                throw error
+            }
+            return near
+        }.value
+    }
+
+    /// Movies left in the temporary folder by a recording that never finished (Pixlift crashed or was killed) or that no
+    /// place took, oldest first; an MP4 beside its movie is half a conversion, not a leftover. Only called at launch, when
+    /// no recording of this app runs.
     static func leftovers() -> [URL] {
         let dir = FileManager.default.temporaryDirectory
         let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.creationDateKey])) ?? []
         // Only a plain file of this user: the temporary folder is shared by every program the user runs, and a planted
         // link to a movie elsewhere would have Pixlift, with its folder grants, copy that movie out (security pass
         // 2026-12-14).
-        return files.filter { $0.lastPathComponent.hasPrefix(prefix) && $0.pathExtension == "mov" && plainOwnFile($0) && !ownerAlive($0) }
+        return files.filter { f in
+            guard f.lastPathComponent.hasPrefix(prefix), plainOwnFile(f), !ownerAlive(f) else { return false }
+            return f.pathExtension == "mov"
+                || f.pathExtension == "mp4" && !files.contains { $0.lastPathComponent == f.deletingPathExtension().lastPathComponent + ".mov" }
+        }
             .sorted { created($0) < created($1) }
     }
 
@@ -342,6 +373,15 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
                     core.drain()
                     if !core.pending.isEmpty { usleep(2000) }
                 }
+                // A writer that failed while recording (the disk filled up) raises here instead of throwing; what it wrote
+                // up to its last fragment stays in the file.
+                guard core.writer.status == .writing else {
+                    let err = core.writer.error ?? NSError(domain: "Pixlift", code: 4)
+                    self.lastStats = core.stats
+                    self.core = nil
+                    c.resume(throwing: err)
+                    return
+                }
                 core.writer.endSession(atSourceTime: end)
                 core.video.markAsFinished(); core.audio.markAsFinished()
                 core.writer.finishWriting {
@@ -370,6 +410,7 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
         var pending: [CMSampleBuffer] = []
         var stopping = false
         var streamEnded = false
+        private var writerFailed = false
         var stats = RecordingStats()
 
         init(
@@ -479,6 +520,7 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
             guard let info = (CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]])?.first,
                   let raw = info[.status] as? Int, SCFrameStatus(rawValue: raw) == .complete,
                   CMSampleBufferGetImageBuffer(sample) != nil else { return }
+            guard writerWorks() else { return }
             stats.framesIn += 1
             let pts = CMSampleBufferGetPresentationTimeStamp(sample)
             if mixer == nil {
@@ -488,8 +530,19 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
             if video.isReadyForMoreMediaData, video.append(sample) { stats.framesWritten += 1 }
         }
 
+        /// A writer that failed writes nothing more: the recording ends then, as when macOS ends it, rather than run on to
+        /// the person's stop with nothing behind it.
+        private func writerWorks() -> Bool {
+            guard writer.status != .writing else { return true }
+            if !writerFailed {
+                writerFailed = true
+                onSystemStop?()
+            }
+            return false
+        }
+
         private func sound(_ sample: CMSampleBuffer, source: Int) {
-            guard let mixer else { return }   // sound starts with the first frame
+            guard let mixer, writerWorks() else { return }   // sound starts with the first frame
             if source == 0 { stats.systemBuffers += 1 } else { stats.micBuffers += 1 }
             mixer.add(sample, source: source)
             if let out = mixer.take() { pending.append(out) }
