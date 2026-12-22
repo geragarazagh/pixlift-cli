@@ -710,7 +710,7 @@ case "tables":
         check(starts.count == left.count + right.count && zip(starts, starts.dropFirst()).allSatisfy { $0 < $1 },
               "two columns: the left column whole, then the right (\(text.replacingOccurrences(of: "\n", with: " / ")))")
         // Plain text: the same lines as Vision's own order, no tabs.
-        let plain = card(cardText, points: 16)
+        let plain = card(cardTexts[0], points: 16)
         let ordered = (try? await recognizeBest(plain)) ?? [], vision = (try? await recognizeBest(plain, structure: false)) ?? []
         check(ordered == vision && !ordered.joined().contains("\t"), "plain text: unchanged (\(ordered.count) lines)")
         sem.signal()
