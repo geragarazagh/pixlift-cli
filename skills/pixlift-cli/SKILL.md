@@ -27,7 +27,7 @@ pixlift-cli clipboard screenshots on                # copy each capture too
 pixlift-cli keys                                    # the hot keys
 ```
 
-The first capture asks for Screen Recording (macOS's own question), the first recording for the microphone. Pixlift shows no alerts: a refused permission or a failed save goes only to the app's stderr, seen when `Pixlift.app/Contents/MacOS/Pixlift` is run from a terminal. With the microphone refused a recording carries the Mac's sound only. `pixlift-cli status --json` shows `screenAccess` and `microphoneAccess` for the terminal.
+The first capture asks for Screen Recording (macOS's own question), the first recording for the microphone. Pixlift shows no alerts: a refused permission or a failed save goes only to the app's stderr, seen when `Pixlift.app/Contents/MacOS/Pixlift` is run from a terminal. With the microphone refused a recording carries the Mac's sound only. `pixlift-cli status --json` shows `terminalScreenAccess` and `microphoneAccess`, both the terminal's own, not Pixlift's.
 
 ## Commands
 
