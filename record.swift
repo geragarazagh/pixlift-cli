@@ -70,7 +70,7 @@ enum MovieFile {
     /// Copies that `bring` was making when Pixlift was killed or the disk went away: hidden files of a dead process.
     static func removeHalfCopies(in folder: URL) {
         for f in (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.creationDateKey])) ?? []
-        where f.lastPathComponent.hasPrefix("." + prefix) && ["mov", "mp4"].contains(f.pathExtension) && plainOwnFile(f) && !ownerAlive(f) {
+        where f.lastPathComponent.hasPrefix("." + prefix) && ["mov", "mp4", "png"].contains(f.pathExtension) && plainOwnFile(f) && !ownerAlive(f) {
             try? FileManager.default.removeItem(at: f)
         }
     }
@@ -335,6 +335,7 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
     private var core: Core?
     private var lastStats = RecordingStats()
     private var lostMicrophone = false
+    private var silentMicrophone = false
 
     init(file: URL, stoppedBySystem: (@Sendable (String?) -> Void)? = nil) {
         self.file = file
@@ -351,11 +352,14 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
         queue.sync { core?.stats ?? lastStats }
     }
 
-    /// Starts recording a whole display, or a `portion` of it (Portion's coordinates); `microphoneID` nil records the Mac's sound only.
     /// After stop(): the microphone went away during the recording and there was no other.
     var endedWithoutMicrophone: Bool { queue.sync { lostMicrophone } }
+    /// After stop(): there was a microphone, and in more than ten seconds (a Bluetooth one takes a few to wake) not one
+    /// buffer came from it.
+    var microphoneSilent: Bool { queue.sync { silentMicrophone } }
 
-    /// Starts recording a whole display; `microphoneID` nil records the Mac's sound only.
+    /// Starts recording a whole display, or a `portion` of it (Portion's coordinates); `microphoneID` nil records the Mac's
+    /// sound only.
     /// Returns `true` if macOS already stopped the stream while start was finishing.
     @discardableResult
     func start(display id: CGDirectDisplayID, portion: CGRect? = nil, maxFPS: Int = 60, microphoneID: String? = nil) async throws -> Bool {
@@ -451,6 +455,7 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
                 core.mic?.stopRunning()
                 core.stopping = true
                 self.lostMicrophone = core.microphoneLost
+                self.silentMicrophone = core.mic != nil && core.stats.micBuffers == 0 && core.mixer.map { (end - $0.start).seconds > 10 } ?? false
                 guard let mixer = core.mixer else {
                     core.writer.cancelWriting()
                     self.lastStats = core.stats
@@ -473,7 +478,9 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
                     c.resume(throwing: err)
                     return
                 }
-                core.writer.endSession(atSourceTime: end)
+                // `end` is the moment of the stop; the first frame may still have come after it, and a session that ends
+                // before it starts raises.
+                core.writer.endSession(atSourceTime: max(end, mixer.start))
                 core.video.markAsFinished(); core.audio.markAsFinished()
                 core.writer.finishWriting {
                     let ok = core.writer.status == .completed
@@ -667,6 +674,7 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
             guard writer.status != .writing else { return true }
             if !writerFailed {
                 writerFailed = true
+                silence()
                 onSystemStop?(nil)
             }
             return false
@@ -692,8 +700,15 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
             let reason = (error as? SCStreamError)?.code == .userStopped ? nil : error.localizedDescription
             queue.async {
                 self.streamEnded = true
+                self.silence()
                 notify?(reason)
             }
+        }
+
+        /// The recording ended by itself: the microphone goes off now, not when the app gets to stop(), which waits for the
+        /// main thread and so for an open alert. After the current buffer: this may run inside the session's own callback.
+        private func silence() {
+            queue.async { self.mic?.stopRunning() }
         }
     }
 }

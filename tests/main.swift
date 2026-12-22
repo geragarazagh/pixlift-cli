@@ -522,6 +522,47 @@ case "keys":
         app.run()
     }
 
+case "gate":
+    // Vision's queues, without Vision. Ten requests behind two that never end: one goes in each time nothing has moved
+    // for the gate's patience, never all together. And one that gives its slot back lets the next in at once.
+    let done = DispatchSemaphore(value: 0)
+    Task.detached {
+        let g = Gate(patience: 0.3)
+        final class Seen: @unchecked Sendable { let l = NSLock(); var t: [Date] = []; func add() { l.lock(); t.append(Date()); l.unlock() }; var all: [Date] { l.lock(); defer { l.unlock() }; return t } }
+        let seen = Seen()
+        await g.enter(); await g.enter()
+        let t0 = Date()
+        for _ in 0..<10 { Task.detached { await g.enter(); seen.add() } }
+        try? await Task.sleep(nanoseconds: 750_000_000)
+        let n = seen.all.count
+        check(n == 2, "two stalled: one more every 0.3 s (\(n) after 0.75 s)")
+        check(seen.all.first.map { $0.timeIntervalSince(t0) > 0.25 } ?? false, "and none before")
+        try? await Task.sleep(nanoseconds: 3_000_000_000)
+        check(seen.all.count == 10, "all get in at last (\(seen.all.count))")
+        let h = Gate(patience: 5)
+        await h.enter(); await h.enter()
+        let second = Seen()
+        for _ in 0..<3 { Task.detached { await h.enter(); second.add() } }
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        await h.leave(); await h.leave()
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        check(second.all.count == 2, "a slot given back is taken at once, no more than were given (\(second.all.count))")
+        // The older queue: a stuck request is given up, the next one runs, and the stuck one's picture is not kept by the clock.
+        let q = VisionQueue(limit: 0.3)
+        let stuck = Task { try await q.run { Thread.sleep(forTimeInterval: 1.5); return 1 } }
+        let next = Task { try await q.run { 2 } }
+        let a = try? await stuck.value, b = try? await next.value
+        check(a == nil && b == 2, "a stuck request fails, the next one runs")
+        final class Picture: @unchecked Sendable {}
+        weak var kept: Picture?
+        let slow = VisionQueue(limit: 60)
+        do { let p = Picture(); kept = p; _ = try? await slow.run { withExtendedLifetime(p) { 3 } } }
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        check(kept == nil, "a finished request's picture is let go, not held until its time limit")
+        done.signal()
+    }
+    done.wait()
+
 case "qr":
     // Copy Text: visible text wins over a barcode in the same area; a barcode alone gives its payload. The QR is drawn
     // at 2 % contrast (250 on 255), which Vision still decodes (security pass 2026-11-14).

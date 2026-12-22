@@ -83,6 +83,10 @@ enum Action: CaseIterable {
     private var systemStoppedGeneration: UInt64 = 0
     private var systemStopReason: String?   // why, when macOS ended it while it was still starting
     private var cancelledGeneration: UInt64 = 0
+    // `start` and `stop` over the control socket say what is wanted, not «the other state»: one that comes while a
+    // recording is starting or being saved is kept until then. The keys are toggles and stay deaf in between.
+    private var stoppedGeneration: UInt64 = 0
+    private var startWhenIdle = false
     private var terminating = false
     var keys: HotKeys?
 
@@ -133,9 +137,19 @@ enum Action: CaseIterable {
         case "toggle":
             toggleRecording()
         case "start":
-            if case .idle = recordingState { toggleRecording() }
+            switch recordingState {
+            case .idle: toggleRecording()
+            case .stopping: startWhenIdle = true
+            case .starting(let generation, _): if stoppedGeneration == generation { stoppedGeneration = 0 }
+            case .recording: break
+            }
         case "stop":
-            if case .recording = recordingState { toggleRecording() }
+            startWhenIdle = false
+            switch recordingState {
+            case .recording(let r, let started, _): if !terminating { beginStopping(r, started: started) }
+            case .starting(let generation, _): stoppedGeneration = generation
+            case .idle, .stopping: break
+            }
         default:
             break
         }
@@ -228,9 +242,11 @@ enum Action: CaseIterable {
     func screenAllowed() -> Bool {
         if CGPreflightScreenCaptureAccess() { return true }
         let d = UserDefaults.standard
+        // Asked for every time: macOS shows its question once, but the request also puts Pixlift back into the list the
+        // alert sends to, after the permission was reset or the entry removed.
+        CGRequestScreenCaptureAccess()
         if !d.bool(forKey: "askedScreen") {
             d.set(true, forKey: "askedScreen")
-            CGRequestScreenCaptureAccess()
             return false
         }
         report(String(format: L("%@ needs screen access"), appName), L("Privacy & Security > Screen & System Audio Recording"))
@@ -281,12 +297,22 @@ enum Action: CaseIterable {
         Task {
             let taken = kind == .area ? await crosshair.select(kind.arguments, to: temp) : await screencapture(kind.arguments, to: temp)
             if kind != .screen { interactive = false; selecting = nil }
-            guard taken else { return }   // Esc
+            guard taken else {
+                // Esc, which the whole screen has not: there the program failed (a full disk, a display just unplugged).
+                if kind == .screen { report("\(appName): \(L("The screenshot was not saved"))", L("macOS made no picture.")) }
+                return
+            }
+            let date = Date()
+            // To another disk or a share the picture is copied off the main thread, as a recording is; a refusal is met
+            // again, and told, by place().
+            var near: URL?
+            if let folder = destinations.folder(.shot)?.url { near = (try? await MovieFile.bring(temp, to: folder)) ?? nil }
             do {
-                try place(temp, .shot, date: Date(), ext: "png")
+                try place(near ?? temp, .shot, date: date, ext: "png")
+                if near != nil { try? FileManager.default.removeItem(at: temp) }
                 if !isRecording { AudioServicesPlaySystemSound(shutter) }
             } catch {
-                try? FileManager.default.removeItem(at: temp)
+                for f in [near, temp] { if let f { try? FileManager.default.removeItem(at: f) } }
                 report("\(appName): \(L("The screenshot was not saved"))", "\(error)")
             }
         }
@@ -297,7 +323,8 @@ enum Action: CaseIterable {
     func place(_ temp: URL, _ kind: Kind, date: Date, ext: String, refused: Error? = nil) throws {
         let d = try deliverCapture(temp, kind, date: date, ext: ext, settings: destinations, clipboard: clipboard, files: clipboardFiles, refused: refused)
         clipboardFiles.sweep()
-        if let p = d.problem { report("\(appName): \(p.title)", p.details) }
+        // A quit waits for no click. A screenshot that is only on the clipboard: no Copy button, it would replace it.
+        if let p = d.problem, !terminating { report("\(appName): \(p.title)", p.details, copy: d.file != nil) }
     }
 
     // MARK: recording
@@ -342,11 +369,14 @@ enum Action: CaseIterable {
     private func beginRecording(_ portion: CGRect? = nil) {
         recordingGeneration += 1
         let gen = recordingGeneration
-        let task = Task { await self.startRecording(generation: gen, portion: portion) }
+        // The display of the key's press: macOS's question about the microphone may open, and be answered, on another.
+        let under = displayUnderPointer()
+        let display = portion.flatMap(displayHolding) ?? (under.id, under.maxFPS)
+        let task = Task { await self.startRecording(generation: gen, display: display, portion: portion) }
         recordingState = .starting(generation: gen, task: task)
     }
 
-    private func startRecording(generation: UInt64, portion: CGRect?) async {
+    private func startRecording(generation: UInt64, display: (id: CGDirectDisplayID, maxFPS: Int), portion: CGRect?) async {
         guard let micID = await microphone() else {
             if case .starting(generation, _) = recordingState { recordingState = .idle }
             return
@@ -355,8 +385,10 @@ enum Action: CaseIterable {
             if case .starting(generation, _) = recordingState { recordingState = .idle }
             return
         }
-        let under = displayUnderPointer()
-        let display = portion.flatMap(displayHolding) ?? (under.id, under.maxFPS)
+        if stoppedGeneration == generation || cancelledGeneration == generation {   // before anything was recorded
+            if case .starting(generation, _) = recordingState { recordingState = .idle }
+            return
+        }
         let temp = MovieFile.temporary()
         let started = Date()
         systemStopReason = nil
@@ -365,7 +397,7 @@ enum Action: CaseIterable {
         }
         do {
             let endedEarly = try await recorder.start(display: display.id, portion: portion, maxFPS: display.maxFPS, microphoneID: micID)
-            if endedEarly || terminating || systemStoppedGeneration == generation || cancelledGeneration == generation {
+            if endedEarly || terminating || systemStoppedGeneration == generation || cancelledGeneration == generation || stoppedGeneration == generation {
                 let stopTask = beginStopping(recorder, started: started, keep: cancelledGeneration != generation, ended: systemStopReason)
                 await stopTask.value
             } else {
@@ -407,16 +439,15 @@ enum Action: CaseIterable {
     }
 
     /// A recording cut short (Pixlift crashed or was killed) left its movie in the temporary folder, playable up to its
-    /// last 10-second fragment (MovieFile). At the next launch, which after a crash is launchd's restart seconds later,
-    /// it is delivered as MP4 under the time it started: to the recordings folder, or the Desktop when that folder is
+    /// last 10-second fragment (MovieFile). At the next launch it is delivered as MP4 under the time it started: to the recordings folder, or the Desktop when that folder is
     /// gone or recordings are not saved to one; never to the clipboard, which the person may be using by then. A movie
     /// with nothing readable in it (killed before its first fragment) is deleted.
     private func recoverRecordings() {
         let movies = MovieFile.leftovers()
-        let folder = destinations.folder(.video)?.url
-        Task.detached(priority: .utility) {   // the folder may be on a slow or sleeping disk
+        let folders = Set(Kind.allCases.compactMap { destinations.folder($0)?.url })
+        Task.detached(priority: .utility) {   // a folder may be on a slow or sleeping disk
             MovieFile.removeOldPictures()
-            if let folder { MovieFile.removeHalfCopies(in: folder) }
+            for f in folders { MovieFile.removeHalfCopies(in: f) }
         }
         guard !movies.isEmpty else { return }
         Task {
@@ -434,9 +465,11 @@ enum Action: CaseIterable {
                 do { near = try await MovieFile.bring(file, to: folder) } catch { folder = desktop }
                 let saved = (try? deliver(near ?? file, to: folder, date: date, ext: ext)) ?? (try? deliver(file, to: desktop, date: date, ext: ext))
                 if let near { try? FileManager.default.removeItem(at: saved == nil ? near : file) }
-                let note = saved.map { "\(appName): a recording cut short was saved: \($0.path)\n" }
-                    ?? "\(appName): a recording cut short could not be saved: \(file.path)\n"
-                FileHandle.standardError.write(Data(note.utf8))
+                if let saved {
+                    report("\(appName): \(L("A recording cut short was saved"))", saved.path)
+                } else {
+                    report("\(appName): \(L("A recording cut short could not be saved"))", file.path)
+                }
             }
         }
     }
@@ -449,13 +482,26 @@ enum Action: CaseIterable {
         return task
     }
 
+    /// The state is idle again before the person is told anything: an alert may wait for hours, and until then the Mac was
+    /// kept awake and every key to record was dead.
     private func finishRecording(_ recorder: Recorder, started: Date, keep: Bool, ended: String?) async {
-        defer { recordingState = .idle }
+        let notes = await deliverRecording(recorder, started: started, keep: keep, ended: ended)
+        recordingState = .idle
+        if startWhenIdle {
+            startWhenIdle = false
+            toggleRecording()
+        }
+        guard !terminating else { return }
+        for n in notes { report("\(appName): \(n.title)", n.details) }
+    }
+
+    private func deliverRecording(_ recorder: Recorder, started: Date, keep: Bool, ended: String?) async -> [(title: String, details: String)] {
+        var notes: [(title: String, details: String)] = []
         do {
             guard keep else {
                 try? await recorder.stop()   // finished before the delete, so no writer still holds the file
                 try? FileManager.default.removeItem(at: recorder.file)
-                return
+                return []
             }
             // A recording that failed (a full disk, an encoder fault) is delivered up to its last fragment, and the fault
             // said after it.
@@ -472,30 +518,31 @@ enum Action: CaseIterable {
                 do { near = try await MovieFile.bring(file, to: folder) } catch { refused = error }
             }
             do {
-                try place(near ?? file, .video, date: started, ext: file.pathExtension, refused: refused)
+                let d = try deliverCapture(near ?? file, .video, date: started, ext: file.pathExtension, settings: destinations, clipboard: clipboard, files: clipboardFiles, refused: refused)
+                clipboardFiles.sweep()
+                if let p = d.problem { notes.append(p) }
                 if near != nil { try? FileManager.default.removeItem(at: file) }
             } catch {
                 // No folder, no Desktop, no clipboard took it: it stays where it is, and the next launch tries again
                 // (recoverRecordings).
                 if let near { try? FileManager.default.removeItem(at: near) }
-                if !terminating { report("\(appName): \(L("The recording was not saved"))", "\(error)\n\(file.path)") }
-                return
+                return [(L("The recording was not saved"), "\(error)\n\(file.path)")]
             }
             // What the person can't see in the file until it is too late to record again.
-            guard !terminating else { return }
             if let cut {
-                report("\(appName): \(L("The recording was cut short"))", "\(cut)")
+                notes.append((L("The recording was cut short"), "\(cut)"))
             } else if let ended {
-                report("\(appName): \(L("The recording was cut short"))", "\(L("macOS ended it:")) \(ended)")
+                notes.append((L("The recording was cut short"), "\(L("macOS ended it:")) \(ended)"))
             } else if recorder.endedWithoutMicrophone {
-                report("\(appName): \(L("The microphone was disconnected"))", L("The rest of the recording has the Mac’s sound only."))
+                notes.append((L("The microphone was disconnected"), L("The rest of the recording has the Mac’s sound only.")))
+            } else if recorder.microphoneSilent {
+                notes.append((L("The microphone gave no sound"), L("The recording has the Mac’s sound only.")))
             }
+            return notes
         } catch {
             try? FileManager.default.removeItem(at: recorder.file)
             try? FileManager.default.removeItem(at: recorder.file.deletingPathExtension().appendingPathExtension("mp4"))
-            if !terminating {
-                report("\(appName): \(L("The recording was not saved"))", "\(error)")
-            }
+            return [(L("The recording was not saved"), "\(error)")]
         }
     }
 
@@ -507,11 +554,15 @@ enum Action: CaseIterable {
         interactive = true
         selecting = .text
         Task {
-            let result = await engine.run(crosshair)
+            let image = await captureSelection(crosshair)
+            // Free for the next key as soon as the crosshair is gone: reading may take a while, just after launch above all.
             interactive = false
             selecting = nil
-            switch result {
-            case .success(let text) where text.isEmpty: break
+            guard let image else { return }   // Esc
+            switch await engine.text(of: image) {
+            case .success(let text) where text.isEmpty:
+                // Nothing there to read: said, or the next paste puts in what was copied before.
+                if !isRecording { NSSound.beep() }
             case .success(let text):
                 clipboard.pasteboard.clearContents()
                 clipboard.pasteboard.setString(text, forType: .string)
