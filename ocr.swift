@@ -409,8 +409,9 @@ func readRetrying(_ image: CGImage) async throws -> [Line] {
     do { return try await read(image) } catch { return try await read(image) }
 }
 
-/// The text, one line per line read; a table's row is one line with its cells joined by tabs (see «tables and columns»).
-/// `structure` false keeps Vision's own line order (the self-test, which checks the reading alone).
+/// The text, one line per line read; a wrapped paragraph is one line (paragraphs.swift), and so is a table's row, its
+/// cells joined by tabs (see «tables and columns»). `structure` false keeps Vision's own lines and their order (the
+/// self-test, which checks the reading alone).
 func recognizeBest(_ image: CGImage, structure: Bool = true) async throws -> [String] {
     let big = upscaled(image, 1.5)
     async let bigLines = readRetrying(big)
@@ -418,12 +419,13 @@ func recognizeBest(_ image: CGImage, structure: Bool = true) async throws -> [St
     async let found = structure ? await layout(of: image) : nil
     let (a, b) = try await (bigLines, plainLines)
     let doc = await found, aspect = CGFloat(image.width) / CGFloat(image.height)
+    func lines(_ rows: [TextRow]) -> [String] { structure ? unwrapped(rows, aspect: aspect) : rows.map(\.text) }
     if b.count > a.count && Double(alnum(b)) > Double(alnum(a)) * 1.15 {
         let pieces = split(b, by: doc, aspect: aspect)
-        return arrange(pieces.map(\.line), pieces.map(\.slot), pieces.map(\.line.text), by: doc, aspect: aspect)
+        return lines(arrange(pieces.map(\.line), pieces.map(\.slot), pieces.map(\.line.text), by: doc, aspect: aspect))
     }
     let pieces = split(try await withTiles(a, of: image), by: doc, aspect: aspect)
-    return arrange(pieces.map(\.line), pieces.map(\.slot), try await restoreForeign(pieces.map(\.line), in: big), by: doc, aspect: aspect)
+    return lines(arrange(pieces.map(\.line), pieces.map(\.slot), try await restoreForeign(pieces.map(\.line), in: big), by: doc, aspect: aspect))
 }
 
 // MARK: tables and columns
@@ -636,8 +638,14 @@ func split(_ lines: [Line], by doc: Layout?, aspect: CGFloat) -> [(line: Line, s
 /// place when the row is pasted into a spreadsheet); and one-line paragraphs side by side on one row are one line,
 /// left to right, joined by tabs. Lines of prose (paragraphs of several lines) are never joined: two columns of an
 /// article stay one after the other.
-func arrange(_ pieces: [Line], _ slots: [Slot?], _ texts: [String], by doc: Layout?, aspect: CGFloat) -> [String] {
-    guard let doc else { return texts }
+func arrange(_ pieces: [Line], _ slots: [Slot?], _ texts: [String], by doc: Layout?, aspect: CGFloat) -> [TextRow] {
+    // A piece that is a line of its own, with what tells whether it was wrapped.
+    func row(_ i: Int) -> TextRow {
+        var paragraph: Int?
+        if case .paragraph(let n)? = slots[i] { paragraph = n }
+        return TextRow(text: texts[i], box: pieces[i].box, firstWord: words(of: pieces[i]).first?.box?.width ?? 0, paragraph: paragraph)
+    }
+    guard let doc else { return pieces.indices.map(row) }
     let alone = pieces.indices.map { i -> Bool in
         guard case .paragraph(let n)? = slots[i] else { return false }
         return doc.paragraphs[n].height < pieces[i].box.height * 1.6
@@ -647,21 +655,22 @@ func arrange(_ pieces: [Line], _ slots: [Slot?], _ texts: [String], by doc: Layo
         let overlap = min(a.maxY, b.maxY) - max(a.minY, b.minY)
         return overlap >= min(a.height, b.height) * 0.5 && max(a.height, b.height) <= min(a.height, b.height) * 2 && apart(a, b)
     }
-    var done = Set<Int>(), tables = Set<Int>(), out: [String] = []
+    var done = Set<Int>(), tables = Set<Int>(), out: [TextRow] = []
     for i in pieces.indices where !done.contains(i) {
         if case .cell(let t, _, _)? = slots[i] {
             guard tables.insert(t).inserted else { continue }
-            out += rows(of: t, doc.tables[t], pieces, slots, texts, aspect: aspect)
+            out += rows(of: t, doc.tables[t], pieces, slots, texts, aspect: aspect).map { TextRow(text: $0) }
             for j in pieces.indices { if case .cell(t, _, _)? = slots[j] { done.insert(j) } }
             continue
         }
-        var row = [i]
+        var beside = [i]
         if alone[i] {
-            row += pieces.indices.filter { $0 != i && !done.contains($0) && alone[$0] && sameRow(pieces[i].box, pieces[$0].box) }
-            if row.filter({ prose(texts[$0]) }).count > 1 { row = [i] }
+            beside += pieces.indices.filter { $0 != i && !done.contains($0) && alone[$0] && sameRow(pieces[i].box, pieces[$0].box) }
+            if beside.filter({ prose(texts[$0]) }).count > 1 { beside = [i] }
         }
-        row.forEach { done.insert($0) }
-        out.append(row.sorted { pieces[$0].box.minX < pieces[$1].box.minX }.map { texts[$0] }.joined(separator: "\t"))
+        beside.forEach { done.insert($0) }
+        out.append(beside.count == 1 ? row(i)
+            : TextRow(text: beside.sorted { pieces[$0].box.minX < pieces[$1].box.minX }.map { texts[$0] }.joined(separator: "\t")))
     }
     return out
 }
@@ -899,10 +908,10 @@ func modelCache() -> URL {
 
 // MARK: capture and engine (OCR.app's, with screencapture's path in one place)
 
-func captureSelection() async -> CGImage? {
+func captureSelection(_ crosshair: Crosshair) async -> CGImage? {
     let file = FileManager.default.temporaryDirectory.appendingPathComponent("ocr-\(UUID().uuidString).png")
     defer { try? FileManager.default.removeItem(at: file) }
-    guard await screencapture(["-i", "-x", "-o", "-r", "-J", "selection"], to: file) else { return nil }
+    guard await crosshair.select(["-i", "-x", "-o", "-r", "-J", "selection"], to: file) else { return nil }
     // Read the bytes and decode now: an image made from the URL decodes lazily, after the defer
     // has deleted the file, and Vision then gets a blank picture (no text, no error). 2026-10-22.
     guard let data = try? Data(contentsOf: file), // Esc: no file
@@ -939,9 +948,9 @@ actor Engine {
         visionLimit = 20
     }
 
-    func run() async -> Result<String, Error> {
+    func run(_ crosshair: Crosshair) async -> Result<String, Error> {
         if !ready { await warmUp() }
-        guard let image = await captureSelection() else { return .success("") }
+        guard let image = await captureSelection(crosshair) else { return .success("") }
         defer { ciContext.clearCaches() }
         do { return .success(try await textFor(image)) }
         catch {

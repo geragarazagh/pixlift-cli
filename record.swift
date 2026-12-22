@@ -14,6 +14,9 @@
 // - Frames come only when the screen changes (ScreenCaptureKit's idle frames are skipped), so a still
 //   screen costs almost nothing and the file has a variable frame rate, like macOS's own.
 // - All three sources run on the host clock, so their timestamps place them on one time line.
+// - A microphone that is unplugged mid-recording (a headset switched off, a monitor's cable) is replaced by the one macOS
+//   uses from then on: the mixer takes any format, and the gap is silence. With none left the rest has the Mac's sound
+//   only, and the person is told at the end (App.finishRecording).
 
 import AVFoundation
 @preconcurrency import ScreenCaptureKit
@@ -112,6 +115,33 @@ enum MovieFile {
 
     static func created(_ url: URL) -> Date {
         (try? url.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? Date()
+    }
+}
+
+/// What Record Selected Portion records of a display: whole pixels, so that the picture is copied and never resampled,
+/// an even number each way, as H.264 needs, and not fewer than 128, since an encoder may refuse a picture of a few
+/// pixels. A smaller portion, or an odd one, is widened by what is beside it.
+struct Crop: Equatable {
+    static let least = 128
+    var source: CGRect          // in points from the display's top left corner: SCStreamConfiguration.sourceRect
+    var width: Int, height: Int // in pixels
+
+    /// `portion` and `display` (its bounds) in the desktop's coordinates, `scale` pixels to a point.
+    init(_ portion: CGRect, on display: CGRect, scale: CGFloat) {
+        // From and to along one side, in pixels of the display. A hundredth off: 100.3 points twice over is 200.6.
+        func side(_ from: CGFloat, _ to: CGFloat, _ length: CGFloat) -> (at: Int, count: Int) {
+            let all = Int((length * scale + 0.01).rounded(.down))
+            let lo = min(max(0, Int((from * scale + 0.01).rounded(.down))), all)
+            let hi = min(max(0, Int((to * scale - 0.01).rounded(.up))), all)
+            var count = max(hi - lo, Crop.least)
+            count += count % 2
+            count = min(count, all - all % 2)
+            return (min(lo, all - count), count)
+        }
+        let x = side(portion.minX - display.minX, portion.maxX - display.minX, display.width)
+        let y = side(portion.minY - display.minY, portion.maxY - display.minY, display.height)
+        width = x.count; height = y.count
+        source = CGRect(x: CGFloat(x.at) / scale, y: CGFloat(y.at) / scale, width: CGFloat(x.count) / scale, height: CGFloat(y.count) / scale)
     }
 }
 
@@ -249,12 +279,15 @@ struct RecordingStats: Sendable {
 final class Recorder: @unchecked Sendable {   // all mutable state (core, lastStats) is accessed exclusively on serial `queue`
     let file: URL
     private let queue = DispatchQueue(label: "com.geragaraza.pixlift.recorder")
-    private let onSystemStop: (@Sendable () -> Void)?
+    /// Called when the recording ends by itself; macOS's reason, or nil when there is nothing to tell: the person pressed
+    /// macOS's own Stop, or the writer failed, which stop() throws.
+    private let onSystemStop: (@Sendable (String?) -> Void)?
     // Accessed exclusively on `queue`.
     private var core: Core?
     private var lastStats = RecordingStats()
+    private var lostMicrophone = false
 
-    init(file: URL, stoppedBySystem: (@Sendable () -> Void)? = nil) {
+    init(file: URL, stoppedBySystem: (@Sendable (String?) -> Void)? = nil) {
         self.file = file
         self.onSystemStop = stoppedBySystem
     }
@@ -269,18 +302,25 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
         queue.sync { core?.stats ?? lastStats }
     }
 
+    /// Starts recording a whole display, or a `portion` of it (Portion's coordinates); `microphoneID` nil records the Mac's sound only.
+    /// After stop(): the microphone went away during the recording and there was no other.
+    var endedWithoutMicrophone: Bool { queue.sync { lostMicrophone } }
+
     /// Starts recording a whole display; `microphoneID` nil records the Mac's sound only.
     /// Returns `true` if macOS already stopped the stream while start was finishing.
     @discardableResult
-    func start(display id: CGDirectDisplayID, maxFPS: Int = 60, microphoneID: String? = nil) async throws -> Bool {
+    func start(display id: CGDirectDisplayID, portion: CGRect? = nil, maxFPS: Int = 60, microphoneID: String? = nil) async throws -> Bool {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        guard let display = content.displays.first(where: { $0.displayID == id }) ?? content.displays.first else {
+        guard let display = content.displays.first(where: { $0.displayID == id }) ?? (portion == nil ? content.displays.first : nil) else {
             throw NSError(domain: "Pixlift", code: 1, userInfo: [NSLocalizedDescriptionKey: "No display to record"])
         }
         // The display's backing pixels in its current mode (3456 x 2234 here): what a screenshot of it has.
         let mode = CGDisplayCopyDisplayMode(display.displayID)
-        let width = mode?.pixelWidth ?? display.width * 2
-        let height = mode?.pixelHeight ?? display.height * 2
+        let crop = portion.map { p in
+            Crop(p, on: CGDisplayBounds(display.displayID), scale: mode.map { CGFloat($0.pixelWidth) / CGFloat(max($0.width, 1)) } ?? 2)
+        }
+        let width = crop?.width ?? mode?.pixelWidth ?? display.width * 2
+        let height = crop?.height ?? mode?.pixelHeight ?? display.height * 2
         let hz = max(maxFPS, 30)
 
         var startError: Error?
@@ -291,6 +331,7 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
                         let core = try Core(
                             file: self.file,
                             display: display,
+                            source: crop?.source,
                             width: width,
                             height: height,
                             hz: hz,
@@ -360,6 +401,7 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
                 }
                 core.mic?.stopRunning()
                 core.stopping = true
+                self.lostMicrophone = core.microphoneLost
                 guard let mixer = core.mixer else {
                     core.writer.cancelWriting()
                     self.lastStats = core.stats
@@ -400,9 +442,11 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
     /// Inner recording state. Created, mutated, and deallocated strictly off the main thread on `queue`.
     private final class Core: NSObject, @unchecked Sendable, SCStreamOutput, SCStreamDelegate, AVCaptureAudioDataOutputSampleBufferDelegate {   // created, mutated, and released exclusively on `queue`
         let queue: DispatchQueue
-        private let onSystemStop: (@Sendable () -> Void)?
+        private let onSystemStop: (@Sendable (String?) -> Void)?
         var stream: SCStream!
         var mic: AVCaptureSession?
+        var microphoneLost = false
+        private var micWatch: NSObjectProtocol?
         let writer: AVAssetWriter
         let video: AVAssetWriterInput
         let audio: AVAssetWriterInput
@@ -416,12 +460,13 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
         init(
             file: URL,
             display: SCDisplay,
+            source: CGRect?,
             width: Int,
             height: Int,
             hz: Int,
             microphoneID: String?,
             queue: DispatchQueue,
-            onSystemStop: (@Sendable () -> Void)?
+            onSystemStop: (@Sendable (String?) -> Void)?
         ) throws {
             self.queue = queue
             self.onSystemStop = onSystemStop
@@ -457,6 +502,7 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
             let filter = SCContentFilter(display: display, excludingWindows: [])
             let c = SCStreamConfiguration()
             c.width = width; c.height = height
+            if let source { c.sourceRect = source }
             c.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(hz))
             c.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange   // what the encoder takes, no conversion
             c.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
@@ -481,6 +527,10 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
                     if session.canAddInput(input) { session.addInput(input) }
                     if session.canAddOutput(output) { session.addOutput(output) }
                     mic = session
+                    micWatch = NotificationCenter.default.addObserver(forName: AVCaptureDevice.wasDisconnectedNotification, object: nil, queue: nil) { [weak self] n in
+                        guard let gone = (n.object as? AVCaptureDevice)?.uniqueID else { return }
+                        queue.async { self?.microphoneGone(gone) }
+                    }
                 }
                 let s = SCStream(filter: filter, configuration: c, delegate: self)
                 try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
@@ -491,6 +541,38 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
                 mic = nil
                 throw error
             }
+        }
+
+        deinit {
+            if let micWatch { NotificationCenter.default.removeObserver(micWatch) }
+        }
+
+        // MARK: the microphone unplugged (on `queue`)
+
+        private func microphoneGone(_ id: String) {
+            guard !stopping, let session = mic,
+                  let old = session.inputs.compactMap({ $0 as? AVCaptureDeviceInput }).first(where: { $0.device.uniqueID == id }) else { return }
+            session.beginConfiguration()
+            session.removeInput(old)
+            session.commitConfiguration()
+            microphoneLost = true
+            takeDefaultMicrophone(tries: 10)
+        }
+
+        /// macOS may need a moment to settle on another default input: asked again every half second, ten times.
+        private func takeDefaultMicrophone(tries: Int) {
+            guard !stopping, let session = mic, session.inputs.isEmpty else { return }
+            if let device = AVCaptureDevice.default(for: .audio), device.isConnected,
+               let input = try? AVCaptureDeviceInput(device: device), session.canAddInput(input) {
+                session.beginConfiguration()
+                session.addInput(input)
+                session.commitConfiguration()
+                if !session.isRunning { session.startRunning() }
+                microphoneLost = false
+                return
+            }
+            guard tries > 1 else { return }
+            queue.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.takeDefaultMicrophone(tries: tries - 1) }
         }
 
         func cancelBeforeStart() {
@@ -536,7 +618,7 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
             guard writer.status != .writing else { return true }
             if !writerFailed {
                 writerFailed = true
-                onSystemStop?()
+                onSystemStop?(nil)
             }
             return false
         }
@@ -558,9 +640,10 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
 
         func stream(_ stream: SCStream, didStopWithError error: Error) {
             let notify = onSystemStop
+            let reason = (error as? SCStreamError)?.code == .userStopped ? nil : error.localizedDescription
             queue.async {
                 self.streamEnded = true
-                notify?()
+                notify?(reason)
             }
         }
     }
