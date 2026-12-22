@@ -152,7 +152,9 @@ extension URLSessionConfiguration {
 
     nonisolated func showUpdateNotFoundWithError(_ error: any Error) async {
         let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
-        await MainActor.run { reply("Pixlift \(current) is the newest version.", "current") }
+        // Sparkle also comes here when there is a newer one this Mac cannot run; its raw value: systemIsTooOld is 3.
+        let tooOld = ((error as NSError).userInfo[SPUNoUpdateFoundReasonKey] as? NSNumber)?.intValue == 3
+        await MainActor.run { reply(tooOld ? "A newer Pixlift needs a newer macOS; Pixlift \(current) is the last for this one." : "Pixlift \(current) is the newest version.", "current") }
     }
 
     nonisolated func showUpdaterError(_ error: any Error) async {
