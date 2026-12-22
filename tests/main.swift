@@ -177,6 +177,10 @@ case "sweep":
     check(!FileManager.default.fileExists(atPath: a.path) && FileManager.default.fileExists(atPath: b.path), "off the clipboard and old: deleted; the one on it stays")
     pb.clearContents(); pb.setString("something else", forType: .string)
     files.sweep(now: date.addingTimeInterval(7200))
+    check(FileManager.default.fileExists(atPath: b.path), "two hours old, only now off the clipboard: kept for the paste that may be reading it")
+    files.sweep(now: date.addingTimeInterval(7200 + 3500))
+    check(FileManager.default.fileExists(atPath: b.path), "off it for less than an hour: kept")
+    files.sweep(now: date.addingTimeInterval(7200 + 3700))
     check(!FileManager.default.fileExists(atPath: b.path) && !FileManager.default.fileExists(atPath: dir.path), "clipboard moved on: deleted, the empty folder too")
     pb.releaseGlobally()
     dropDefaults()
@@ -199,9 +203,23 @@ case "leftovers":
     check(!found.contains(link.lastPathComponent), "a link planted in the temporary folder is not a leftover")
     check(found.contains(mine.lastPathComponent), "a plain movie whose process is gone is a leftover")
     check(MovieFile.temporary().lastPathComponent.hasPrefix("\(MovieFile.prefix)\(getpid())-"), "a new movie is named with its process id")
+    check(!MovieFile.temporary().path.hasPrefix(tmp.path), "and lies outside the temporary folder, which macOS empties when it starts")
+    // The same id on a program started after the movie was made (the Mac was restarted): a leftover.
+    try! FileManager.default.setAttributes([.creationDate: Date().addingTimeInterval(-3600)], ofItemAtPath: live.path)
+    check(!MovieFile.ownerAlive(live), "a movie older than the program that has its id now is a leftover")
+    try! FileManager.default.setAttributes([.creationDate: Date()], ofItemAtPath: live.path)
+    // Two copies recovering at once: one gets the movie.
+    let taken = MovieFile.claim(mine)
+    check(taken != nil && MovieFile.claim(mine) == nil && FileManager.default.fileExists(atPath: taken!.path), "only one copy can take a leftover")
+    // Half a copy on another disk goes with its process; a live one's and a person's own files stay.
+    let away = URL(fileURLWithPath: args[2]).appendingPathComponent("away"); try! FileManager.default.createDirectory(at: away, withIntermediateDirectories: true)
+    let half = away.appendingPathComponent(".pixlift-\(getpid())-x.mp4"), going = away.appendingPathComponent(".pixlift-\(sleeper.processIdentifier)-x.mp4"), own = away.appendingPathComponent("pixlift-1-notes.mp4")
+    for u in [half, going, own] { FileManager.default.createFile(atPath: u.path, contents: Data([1])) }
+    MovieFile.removeHalfCopies(in: away)
+    check(!FileManager.default.fileExists(atPath: half.path) && FileManager.default.fileExists(atPath: going.path) && FileManager.default.fileExists(atPath: own.path), "half a copy goes, a running one and other files stay")
     sleeper.terminate(); sleeper.waitUntilExit()
     check(Set(MovieFile.leftovers().map(\.lastPathComponent)).contains(live.lastPathComponent), "its process gone, the movie is a leftover")
-    for u in [live, link, mine] { try? FileManager.default.removeItem(at: u) }
+    for u in [live, link, mine, taken!] { try? FileManager.default.removeItem(at: u) }
 
 case "socket":
     // A command written a moment after the connection is still answered (accept() passed O_NONBLOCK on, and a late
@@ -249,7 +267,7 @@ case "fallback":
         let pb = NSPasteboard(name: .init("pixlift-test-fallback-\(getpid())"))
         let clip = Clipboard(pb)
         let d = freshDefaults(); let s = Destinations(d)
-        let files = ClipboardFiles(folder: root.appendingPathComponent("Clipboard"), defaults: d, pasteboard: pb)
+        let files = ClipboardFiles(folder: root.appendingPathComponent("Clipboard"), unsaved: root.appendingPathComponent("Unsaved"), defaults: d, pasteboard: pb)
         func temp(_ ext: String) -> URL { let u = root.appendingPathComponent(UUID().uuidString + "." + ext); fm.createFile(atPath: u.path, contents: picture); return u }
         func marker() { pb.clearContents(); pb.setString("marker", forType: .string) }
         func contents(_ u: URL) -> [String] { ((try? fm.contentsOfDirectory(atPath: u.path)) ?? []).filter { !$0.hasPrefix(".") }.sorted() }
@@ -285,8 +303,15 @@ case "fallback":
               "folder and Desktop refuse: alert names both and says it was copied")
         // A recording: kept in the clipboard folder and copied as that file.
         (r, t) = run(.video, "mp4", Destination(place: .folder, folder: locked.path, clipboard: false), desk: lockedDesk)
-        check(r?.file?.deletingLastPathComponent().path == files.folder.path && fileURL() == r?.file?.path && r?.problem?.title == L("The recording was not saved"),
-              "folder and Desktop refuse, recording: the file in the clipboard folder, on the clipboard")
+        check(r?.file?.deletingLastPathComponent().path == files.unsaved.path && fileURL() == r?.file?.path && r?.problem?.title == L("The recording was not saved") && r!.problem!.details.contains(r!.file!.path),
+              "folder and Desktop refuse, recording: kept among the recordings, on the clipboard, the alert says where")
+        marker(); files.sweep(now: Date().addingTimeInterval(9000)); files.sweep(now: Date().addingTimeInterval(18000))
+        check(fm.fileExists(atPath: r!.file!.path), "and it is never swept")
+        // The folder's disk went away while the recording was copied to it: the Desktop gets it.
+        s.set(.video, Destination(place: .folder, folder: root.appendingPathComponent("Unplugged").path, clipboard: false)); marker(); date += 1
+        let lost = temp("mp4")
+        let l = try? deliverCapture(lost, .video, date: date, ext: "mp4", settings: s, desk: desk, clipboard: clip, files: files, refused: NSError(domain: "x", code: 1))
+        check(l?.file?.deletingLastPathComponent().path == desk.path && l?.problem != nil && pb.string(forType: .string) == "marker", "disk gone during the copy: saved to the Desktop")
         // The Desktop itself chosen and refusing, clipboard on: copied as the picture, one failure named.
         (r, t) = run(.shot, "png", Destination(place: .desktop, clipboard: true), desk: lockedDesk)
         check(r?.copied == true && pb.data(forType: .png) == picture && r?.problem?.details.components(separatedBy: "\n").count == 2, "Desktop chosen and refusing: copied, alert")

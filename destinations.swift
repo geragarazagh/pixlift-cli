@@ -133,13 +133,14 @@ func deliverCapture(_ temp: URL, _ kind: Kind, date: Date, ext: String, settings
     var out = Delivery()
     let copy = settings.get(kind).clipboard
     let notSaved = kind == .shot ? L("The screenshot was not saved") : L("The recording was not saved")
+    var failures: [String] = []
 
     func toClipboardOnly() throws {
         if kind == .shot {
             clipboard.put(picture: try Data(contentsOf: temp))
             try? FileManager.default.removeItem(at: temp)
         } else {
-            let file = try files.keep(temp, date: date, ext: ext)
+            let file = try files.keep(temp, date: date, ext: ext, forGood: !failures.isEmpty)
             clipboard.put(file, picture: false)
             files.placed(file)
             out.file = file
@@ -151,11 +152,10 @@ func deliverCapture(_ temp: URL, _ kind: Kind, date: Date, ext: String, settings
         try toClipboardOnly()
         return out
     }
-    var failures: [String] = []
     if let missing { failures.append("\(missing): \(L("not found"))") }
     var saved: URL?
     do {
-        if let refused { throw refused }
+        if let refused, missing == nil { throw refused }   // missing: the disk went away since, and `target` is the Desktop
         saved = try deliver(temp, to: target, date: date, ext: ext)
     } catch {
         failures.append("\(target.path): \(error.localizedDescription)")
@@ -178,7 +178,7 @@ func deliverCapture(_ temp: URL, _ kind: Kind, date: Date, ext: String, settings
     }
     // Neither the folder nor the Desktop took it: the clipboard keeps it.
     try toClipboardOnly()
-    out.problem = (notSaved, (failures + [L("Not saved, but copied to the clipboard.")]).joined(separator: "\n"))
+    out.problem = (notSaved, (failures + [L("Not saved, but copied to the clipboard.")] + (out.file.map { [$0.path] } ?? [])).joined(separator: "\n"))
     return out
 }
 
@@ -189,26 +189,39 @@ func deliverCapture(_ temp: URL, _ kind: Kind, date: Date, ext: String, settings
 // lives in ~/Library/Caches/com.geragaraza.pixlift/Clipboard under the capture's own name, beside Vision's model, so
 // Pixlift's files stay in one removable place and `brew uninstall --zap` takes them. Not $TMPDIR: macOS deletes what
 // lies there unopened for three days, under a paste that may still come.
-// Cleaning: a file goes once it is no longer on the clipboard (the clipboard's change count moved on since Pixlift put
-// it there) and is more than an hour old. The hour covers a paste still being read when the clipboard moves on; the
-// check runs at launch, after every capture and every hour. While it stays on the clipboard it stays on disk, quits and
-// relaunches included (the count survives them; a restart empties the clipboard, and the count with it).
+// Cleaning: a file goes an hour after it was first seen off the clipboard (the clipboard's change count moved on since
+// Pixlift put it there). The hour covers a paste still being read when the clipboard moves on, so it runs from then and
+// not from the recording's own time; the check runs at launch, after every capture and every hour. While it stays on the
+// clipboard it stays on disk, quits and relaunches included (the count survives them; a restart empties the clipboard,
+// and the count with it).
+// A recording that was to be saved and that neither the folder nor the Desktop took is not one of these: it is the only
+// copy of something the person wanted kept, so it lies among the recordings (MovieFile.folder) under its own name, is
+// never swept, and the alert says where.
 
 final class ClipboardFiles {
     static let grace: TimeInterval = 3600
     let folder: URL
     let d: UserDefaults
     let pasteboard: NSPasteboard
+    let unsaved: URL         // where a recording no place took stays for good
+    private let key: String
 
-    init(folder: URL? = nil, defaults: UserDefaults = .standard, pasteboard: NSPasteboard) {
+    /// A test copy (`--pasteboard NAME`) has a folder and settings keys of its own: with the app's it compared the real
+    /// recording against its own pasteboard's change count and deleted it from under the clipboard.
+    init(folder: URL? = nil, unsaved: URL = MovieFile.folder, defaults: UserDefaults = .standard, pasteboard: NSPasteboard) {
+        let test = pasteboard.name != .general
         self.folder = folder ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent(Bundle.main.bundleIdentifier ?? "com.geragaraza.pixlift").appendingPathComponent("Clipboard")
+            .appendingPathComponent(Bundle.main.bundleIdentifier ?? "com.geragaraza.pixlift").appendingPathComponent(test ? "Clipboard test" : "Clipboard")
+        key = test ? "clipboardFile.test" : "clipboardFile"
+        self.unsaved = unsaved
         d = defaults
         self.pasteboard = pasteboard
     }
 
-    /// Moves a finished recording here under its own name; call `placed` once it is on the clipboard.
-    func keep(_ temp: URL, date: Date, ext: String) throws -> URL {
+    /// Moves a finished recording here under its own name; call `placed` once it is on the clipboard. `forGood`: it was
+    /// to be saved and no place took it.
+    func keep(_ temp: URL, date: Date, ext: String, forGood: Bool = false) throws -> URL {
+        let folder = forGood ? unsaved : folder
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let dest = freeName(in: folder, for: date, ext: ext)
         try FileManager.default.moveItem(at: temp, to: dest)
@@ -216,19 +229,25 @@ final class ClipboardFiles {
     }
 
     func placed(_ file: URL) {
-        d.set(file.lastPathComponent, forKey: "clipboardFile")   // a name in this folder: paths may come back through /private
-        d.set(pasteboard.changeCount, forKey: "clipboardFile.count")
+        d.set(file.lastPathComponent, forKey: key)   // a name in this folder: paths may come back through /private
+        d.set(pasteboard.changeCount, forKey: "\(key).count")
     }
 
-    /// Deletes what is off the clipboard and older than the grace; the folder itself goes when empty.
+    /// Deletes what has been off the clipboard longer than the grace; the folder itself goes when empty.
     func sweep(now: Date = Date()) {
         let fm = FileManager.default
-        guard let files = try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey]) else { return }
-        let onClipboard = d.integer(forKey: "clipboardFile.count") == pasteboard.changeCount ? d.string(forKey: "clipboardFile") : nil
-        for f in files where f.lastPathComponent != onClipboard {
-            let made = (try? f.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-            if now.timeIntervalSince(made) > Self.grace { try? fm.removeItem(at: f) }
+        let known = d.dictionary(forKey: "\(key).off") as? [String: Date] ?? [:]
+        guard let files = try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) else {
+            if !known.isEmpty { d.removeObject(forKey: "\(key).off") }
+            return
         }
+        let onClipboard = d.integer(forKey: "\(key).count") == pasteboard.changeCount ? d.string(forKey: key) : nil
+        var off: [String: Date] = [:]   // when each file was first seen off the clipboard
+        for f in files where f.lastPathComponent != onClipboard {
+            let since = min(known[f.lastPathComponent] ?? now, now)
+            if now.timeIntervalSince(since) > Self.grace { try? fm.removeItem(at: f) } else { off[f.lastPathComponent] = since }
+        }
+        if off != known { d.set(off, forKey: "\(key).off") }
         if (try? fm.contentsOfDirectory(atPath: folder.path))?.isEmpty == true { try? fm.removeItem(at: folder) }
     }
 }

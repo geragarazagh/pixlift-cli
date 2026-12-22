@@ -413,10 +413,16 @@ enum Action: CaseIterable {
     /// with nothing readable in it (killed before its first fragment) is deleted.
     private func recoverRecordings() {
         let movies = MovieFile.leftovers()
+        let folder = destinations.folder(.video)?.url
+        Task.detached(priority: .utility) {   // the folder may be on a slow or sleeping disk
+            MovieFile.removeOldPictures()
+            if let folder { MovieFile.removeHalfCopies(in: folder) }
+        }
         guard !movies.isEmpty else { return }
         Task {
-            for mov in movies {
-                let date = MovieFile.created(mov)
+            for left in movies {
+                let date = MovieFile.created(left)
+                guard let mov = MovieFile.claim(left) else { continue }   // another copy took it
                 var file = mov, ext = mov.pathExtension
                 if ext == "mov", let mp4 = try? await MovieFile.mp4(from: mov) {
                     file = mp4; ext = "mp4"
