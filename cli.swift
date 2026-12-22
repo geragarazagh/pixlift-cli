@@ -117,14 +117,29 @@ private func pixKickstartAfterExit() -> Bool {
 }
 
 // Called when the binary runs as the app (no command): settles which copy runs, as above.
-@MainActor func joinLoginJob() {
+/// True: this copy is the login job's own.
+@MainActor func joinLoginJob() -> Bool {
     if pixIsJob {
         let others = pixOthers()
         others.forEach { $0.terminate() }
-        if !pixWait(30, { others.allSatisfy(\.isTerminated) }) { others.forEach { $0.forceTerminate() } }
-    } else if pixLogin.status == .enabled, pixKickstartAfterExit() {
-        exit(0)
+        // One that is saving a recording answers, and is waited for; one that hangs is ended.
+        if !pixWait(30, { others.allSatisfy(\.isTerminated) }), RecordingIPC.state() == nil || !pixWait(600, { others.allSatisfy(\.isTerminated) }) {
+            others.forEach { $0.forceTerminate() }
+        }
+        return true
     }
+    if pixLogin.status == .enabled, pixKickstartAfterExit() { exit(0) }
+    return false
+}
+
+/// Quits the running copies and waits. A recording is finished and saved first, which on a slow disk took longer than the
+/// 30 seconds waited here: the command failed, Pixlift quit a moment later all the same, and nobody started it again.
+@MainActor private func pixQuit() -> Bool {
+    pixOthers().forEach { $0.terminate() }
+    if pixWait(30, { !pixRunning() }) { return true }
+    guard RecordingIPC.state() != nil else { return false }   // it does not answer: it hangs
+    FileHandle.standardError.write(Data("Pixlift is saving a recording; waiting for it.\n".utf8))
+    return pixWait(600, { !pixRunning() })
 }
 
 // Runs the main run loop until `done` or the time is up; true when done.
@@ -146,16 +161,18 @@ private func runOCRFiles(_ paths: [String]) -> Never {
     var failed = false
     Task.detached {
         for (i, path) in paths.enumerated() {
-            guard let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
-                  let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+            guard let images = pages(of: URL(fileURLWithPath: path)) else {
                 FileHandle.standardError.write(Data("unreadable: \(path)\n".utf8))
                 failed = true
                 continue
             }
             if paths.count > 1 { print((i > 0 ? "\n" : "") + "==> \(path) <==") }
-            do { print(try await textFor(img)) } catch {
-                FileHandle.standardError.write(Data("error (\(path)): \(error)\n".utf8))
-                failed = true
+            for image in images {
+                do { print(try await textFor(image)) } catch {
+                    FileHandle.standardError.write(Data("error (\(path)): \(error)\n".utf8))
+                    failed = true
+                }
+                ciContext.clearCaches()   // a batch would keep every picture's
             }
         }
         sem.signal()
@@ -181,15 +198,7 @@ private func runScreenshot(_ args: [String], usage: String) -> Never {
     guard CGPreflightScreenCaptureAccess() else {
         pixFail("No Screen Recording permission for the terminal running \(pixliftCliName).")
     }
-    let dest: URL
-    if let outPath {
-        dest = URL(fileURLWithPath: outPath)
-        if FileManager.default.fileExists(atPath: dest.path) { pixFail("File already exists: \(dest.path)") }
-    } else {
-        let d = Destinations(pixDefaults).get(.shot)
-        let folder = (d.place == .folder ? d.folder.map { URL(fileURLWithPath: $0) } : nil) ?? desktop
-        dest = freeName(in: folder, for: Date(), ext: "png")
-    }
+    if let outPath, FileManager.default.fileExists(atPath: outPath) { pixFail("File already exists: \(URL(fileURLWithPath: outPath).path)") }
     let temp = FileManager.default.temporaryDirectory.appendingPathComponent("pixlift-cli-\(UUID().uuidString).png")
     let p = Process()
     p.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
@@ -199,14 +208,28 @@ private func runScreenshot(_ args: [String], usage: String) -> Never {
         try? FileManager.default.removeItem(at: temp)
         pixFail("Screenshot failed (check display number and Screen Recording permission).")
     }
-    do {
-        try FileManager.default.moveItem(at: temp, to: dest)
-    } catch {
-        try? FileManager.default.removeItem(at: temp)
-        pixFail("Could not save screenshot to \(dest.path): \(error.localizedDescription)")
+    if let outPath {
+        let dest = URL(fileURLWithPath: outPath)
+        do { try FileManager.default.moveItem(at: temp, to: dest) } catch {
+            try? FileManager.default.removeItem(at: temp)
+            pixFail("Could not save screenshot to \(dest.path): \(error.localizedDescription)")
+        }
+        print(dest.path)
+        exit(0)
     }
-    print(dest.path)
-    exit(0)
+    // The folder set for screenshots; the Desktop, with a word, when it is gone or refuses, as the app itself does.
+    let place = Destinations(pixDefaults).folder(.shot) ?? (desktop, nil), date = Date()
+    var why = place.missing.map { "\($0): not found" }
+    for folder in why == nil && place.url != desktop ? [place.url, desktop] : [desktop] {
+        do {
+            let saved = try deliver(temp, to: folder, date: date, ext: "png")
+            if let why { FileHandle.standardError.write(Data("\(why); saved to the Desktop\n".utf8)) }
+            print(saved.path)
+            exit(0)
+        } catch { why = [why, "\(folder.path): \(error.localizedDescription)"].compactMap { $0 }.joined(separator: "\n") }
+    }
+    try? FileManager.default.removeItem(at: temp)
+    pixFail("Could not save the screenshot.\n\(why ?? "")")
 }
 
 @MainActor private func runColor(_ args: [String], usage: String) -> Never {
@@ -218,7 +241,8 @@ private func runScreenshot(_ args: [String], usage: String) -> Never {
     let temp = FileManager.default.temporaryDirectory.appendingPathComponent("pixlift-color-\(UUID().uuidString).png")
     let p = Process()
     p.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-    p.arguments = ["-x", "-R", "\(Int(x)),\(Int(y)),1,1", temp.path]
+    // Down, not towards zero: left of and above the main display the coordinates are negative.
+    p.arguments = ["-x", "-R", "\(Int(x.rounded(.down))),\(Int(y.rounded(.down))),1,1", temp.path]
     do { try p.run(); p.waitUntilExit() } catch { pixFail("screencapture failed: \(error)") }
     // Read, then removed at once: every way out below is exit(), which skips a defer (a defer here left one PNG of the
     // screen in TMPDIR per call, 2026-11-23).
@@ -229,7 +253,7 @@ private func runScreenshot(_ args: [String], usage: String) -> Never {
           let rep = NSBitmapImageRep(data: data),
           let color = rep.colorAt(x: rep.pixelsWide / 2, y: rep.pixelsHigh / 2),
           let hex = App.hex(color) else {
-        pixFail("Could not read pixel at (\(Int(x)), \(Int(y))).")
+        pixFail("Could not read pixel at (\(x), \(y)).")
     }
     print(hex)
     exit(0)
@@ -242,6 +266,8 @@ private func runScreenshot(_ args: [String], usage: String) -> Never {
     let running = pixRunning()
     let d = Destinations(pixDefaults)
     let shot = d.get(.shot), video = d.get(.video)
+    let recording = running ? RecordingIPC.state() : false
+    // This terminal's own: they decide whether `screenshot` and `color` work here, and say nothing of Pixlift's.
     let screenAccess = CGPreflightScreenCaptureAccess()
     let micStatus = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
     func destDict(_ x: Destination) -> [String: Any] {
@@ -253,6 +279,7 @@ private func runScreenshot(_ args: [String], usage: String) -> Never {
         pixJSON([
             "version": version,
             "running": running,
+            "recording": recording.map { $0 as Any } ?? NSNull(),
             "screenAccess": screenAccess,
             "microphoneAccess": micStatus,
             "screenshots": destDict(shot),
@@ -261,6 +288,7 @@ private func runScreenshot(_ args: [String], usage: String) -> Never {
     }
     print("version: \(version)")
     print("running: \(running ? "yes" : "no")")
+    print("recording: \(recording.map { $0 ? "yes" : "no" } ?? "unknown")")
     print("screenshots: saveTo=\(shot.place.rawValue) clipboard=\(shot.clipboard ? "yes" : "no")\(shot.folder.map { " folder=\($0)" } ?? "")")
     print("recordings: saveTo=\(video.place.rawValue) clipboard=\(video.clipboard ? "yes" : "no")\(video.folder.map { " folder=\($0)" } ?? "")")
     exit(0)
@@ -347,8 +375,7 @@ private func pixAction(_ word: String) -> Action? {
     guard args.count == 2 else { pixFail(usage) }
     guard let a = pixAction(args[0]) else { pixFail("Unknown action “\(args[0])”: \(Action.allCases.map(\.id).joined(separator: ", ")).") }
     guard let new = parseShortcut(args[1]) else { pixFail("Unknown shortcut “\(args[1])”: write it as ⌥⌘7 or opt+cmd+7.") }
-    // A plain letter or Shift + letter would stop typing that letter everywhere. F-keys type nothing.
-    if new.mods & (cmdKey | optionKey | controlKey) == 0 && functionKeys[new.key] == nil { pixFail("\(title(new)): \(L("Needs ⌘, ⌥ or ⌃"))") }
+    if let why = needs(new) { pixFail("\(title(new)): \(why)") }
     if let other = Action.allCases.first(where: { $0 != a && storedShortcut($0, pixDefaults) == new }) {
         pixFail("\(title(new)): \(L("Already in use")) (\(other.id))")
     }
@@ -377,23 +404,23 @@ private func pixAction(_ word: String) -> Action? {
                 // The job starts its own copy at once (RunAtLoad). A copy already running is quit first (a recording is
                 // finished and delivered, as on `stop`) so the two never overlap: after an overlap LaunchServices
                 // answered every later `open` with error -600 (measured on HoldQ 2026-12-09). Already on: nothing is quit.
-                if pixLogin.status != .enabled && pixRunning() {
-                    pixOthers().forEach { $0.terminate() }
-                    guard pixWait(30, { !pixRunning() }) else { pixFail("Pixlift did not quit; Open at Login left off.") }
+                if pixLogin.status != .enabled {
+                    let wasRunning = pixRunning()
+                    if wasRunning { guard pixQuit() else { pixFail("Pixlift did not quit; Open at Login left off.") } }
+                    do { try pixLogin.register() } catch {
+                        if wasRunning { pixOpen() }   // it was quit for this: not left off
+                        throw error
+                    }
                 }
-                try pixLogin.register()
-            } else if pixLogin.status != .notRegistered {
+            } else if pixLogin.status == .enabled || pixLogin.status == .requiresApproval {   // .notFound: never on
                 // Removing the job makes launchd kill the copy it runs at once, by signal, with no quit path (a running
                 // recording would be cut; measured on HoldQ 2026-12-09). Open at Login off asks for no quit, so a running
                 // copy is quit cleanly first, as `stop` does (a recording is finished and delivered), and started again
                 // after, unwatched as any start with Open at Login off.
                 let wasRunning = pixRunning()
-                if wasRunning {
-                    pixOthers().forEach { $0.terminate() }
-                    guard pixWait(30, { !pixRunning() }) else { pixFail("Pixlift did not quit; Open at Login left on.") }
-                }
+                if wasRunning { guard pixQuit() else { pixFail("Pixlift did not quit; Open at Login left on.") } }
+                defer { if wasRunning { pixOpen() } }
                 try pixLogin.unregister()
-                if wasRunning { pixOpen() }
             }
         } catch {
             pixFail("Open at Login could not be turned \(on ? "on" : "off"): \(error.localizedDescription)")
@@ -463,7 +490,7 @@ private func pixAction(_ word: String) -> Action? {
            \(pixliftCliName) color X Y                            prints sRGB #RRGGBB of the screen pixel at (X, Y)
            \(pixliftCliName) status [--json]                      prints version, running state and destinations
            \(pixliftCliName) keys [--json]                        prints each action's hot key
-           \(pixliftCliName) key ACTION SHORTCUT                  sets one: area, window, screen, record, text, colour,
+           \(pixliftCliName) key ACTION SHORTCUT                  sets one: area, window, screen, record, record-portion, text, colour,
                                                                   cancel-recording (on only while recording); ⌥⌘7 or opt+cmd+7
            \(pixliftCliName) save screenshots|recordings desktop|none|FOLDER   where captures are saved
            \(pixliftCliName) clipboard screenshots|recordings on|off           whether captures are copied
@@ -516,8 +543,7 @@ private func pixAction(_ word: String) -> Action? {
     case "stop":
         guard tail.isEmpty else { pixFail(usage) }
         // A running recording is finished and delivered first (App.applicationShouldTerminate), hence the longer wait.
-        pixOthers().forEach { $0.terminate() }
-        guard pixWait(30, { !pixRunning() }) else { pixFail("Pixlift did not quit.") }
+        guard pixQuit() else { pixFail("Pixlift did not quit.") }
         print("running: no"); exit(0)
     case "update":
         guard tail.isEmpty else { pixFail(usage) }

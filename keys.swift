@@ -43,15 +43,15 @@ let namedKeys: [Int: String] = [
     kVK_LeftArrow: "←", kVK_RightArrow: "→", kVK_UpArrow: "↑", kVK_DownArrow: "↓", kVK_Home: "↖", kVK_End: "↘",
     kVK_PageUp: "⇞", kVK_PageDown: "⇟", kVK_ForwardDelete: "⌦", kVK_Delete: "⌫", kVK_Return: "↩", kVK_Tab: "⇥", kVK_Space: "Space", kVK_Escape: "Esc"]
 
-/// The character a key types with no modifier in the current ASCII-capable layout ("" when none).
-private func keyChar(_ key: Int) -> String {
+/// The character a key types with no modifier, or with Shift, in the current ASCII-capable layout ("" when none).
+private func keyChar(_ key: Int, shift: Bool = false) -> String {
     guard let source = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue(),
           let raw = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return "" }
     let data = unsafeBitCast(raw, to: CFData.self)
     let layout = unsafeBitCast(CFDataGetBytePtr(data), to: UnsafePointer<UCKeyboardLayout>.self)
     var dead: UInt32 = 0, count = 0
     var chars = [UniChar](repeating: 0, count: 4)
-    UCKeyTranslate(layout, UInt16(key), UInt16(kUCKeyActionDisplay), 0, UInt32(LMGetKbdType()),
+    UCKeyTranslate(layout, UInt16(key), UInt16(kUCKeyActionDisplay), shift ? UInt32(shiftKey >> 8) : 0, UInt32(LMGetKbdType()),
                    OptionBits(kUCKeyTranslateNoDeadKeysBit), &dead, 4, &count, &chars)
     return String(utf16CodeUnits: chars, count: count)
 }
@@ -100,8 +100,15 @@ func parseShortcut(_ text: String) -> Shortcut? {
                                 "esc": kVK_Escape, "escape": kVK_Escape]
     if let k = names[lower] ?? namedKeys.first(where: { $0.value.lowercased() == lower })?.key { return Shortcut(key: k, mods: mods) }
     guard last.count == 1 else { return nil }
-    for k in 0..<128 where keyChar(k).lowercased() == lower && functionKeys[k] == nil && namedKeys[k] == nil {
-        return Shortcut(key: k, mods: mods)
+    // Without Shift, then with it (the digits of a French keyboard, «+» of a US one); never the keypad's key, which types
+    // the same character and which a MacBook does not have.
+    let keypad = [kVK_ANSI_Keypad0, kVK_ANSI_Keypad1, kVK_ANSI_Keypad2, kVK_ANSI_Keypad3, kVK_ANSI_Keypad4, kVK_ANSI_Keypad5, kVK_ANSI_Keypad6,
+                  kVK_ANSI_Keypad7, kVK_ANSI_Keypad8, kVK_ANSI_Keypad9, kVK_ANSI_KeypadPlus, kVK_ANSI_KeypadMinus, kVK_ANSI_KeypadMultiply,
+                  kVK_ANSI_KeypadDivide, kVK_ANSI_KeypadDecimal, kVK_ANSI_KeypadEquals, kVK_ANSI_KeypadEnter, kVK_ANSI_KeypadClear]
+    for shift in [false, true] {
+        for k in 0..<128 where keyChar(k, shift: shift).lowercased() == lower && functionKeys[k] == nil && namedKeys[k] == nil && !keypad.contains(k) {
+            return Shortcut(key: k, mods: mods)
+        }
     }
     return nil
 }
@@ -122,7 +129,17 @@ func takenByMacOS(_ s: Shortcut) -> Bool {
 func storedShortcut(_ a: Action, _ d: UserDefaults) -> Shortcut {
     guard d.object(forKey: "\(a.id).key") != nil else { return a.defaultShortcut }
     let s = Shortcut(key: d.integer(forKey: "\(a.id).key"), mods: d.integer(forKey: "\(a.id).mods"))
-    return (0...0x7F).contains(s.key) && s.mods >= 0 && s.mods & ~(cmdKey | optionKey | controlKey | shiftKey) == 0 ? s : a.defaultShortcut
+    guard (0...0x7F).contains(s.key), s.mods >= 0, s.mods & ~(cmdKey | optionKey | controlKey | shiftKey) == 0 else { return a.defaultShortcut }
+    return needs(s) == nil || s.mods == cmdKey ? s : a.defaultShortcut   // a ⌘ key set before those were refused stays the person's
+}
+
+/// Why this cannot be a key for the whole Mac, nil when it can. A plain letter or Shift + letter would stop typing that
+/// letter everywhere (F-keys type nothing); ⌘ with a letter or a digit alone is every app's own (⌘W, ⌘C).
+func needs(_ s: Shortcut) -> String? {
+    if functionKeys[s.key] != nil { return nil }
+    if s.mods & (cmdKey | optionKey | controlKey) == 0 { return L("Needs ⌘, ⌥ or ⌃") }
+    if s.mods == cmdKey && namedKeys[s.key] == nil { return L("Needs ⌥, ⌃ or ⇧ too") }
+    return nil
 }
 
 /// Whether macOS takes this key as a hot key: registered for a moment and let go. Used by `pixlift-cli key` before it
@@ -146,7 +163,7 @@ private var onHotKey: ((UInt32) -> Void)?
 
 /// A fault the windowed edition showed in an alert: with no window it goes to stderr (Console, or the terminal the app
 /// was started from).
-func report(_ title: String, _ details: String) {
+func report(_ title: String, _ details: String, copy: Bool = true) {   // `copy`: the windowed edition's button
     FileHandle.standardError.write(Data("\(title)\n\(details)\n".utf8))
 }
 

@@ -863,6 +863,45 @@ func textFor(_ image: CGImage) async throws -> String {
     return qr.joined(separator: "\n")
 }
 
+// MARK: pictures from files
+
+/// The pictures in a file as a person sees them: every page of a TIFF (a scan, a fax), turned as the camera was held, and
+/// with nothing see-through, which Vision takes for black. Nil when the file is no picture. (Half a file cannot be told from
+/// a whole one: ImageIO calls both complete, measured 2026-12-22 on PNG, JPEG and HEIC.)
+func pages(of file: URL) -> [CGImage]? {
+    guard let src = CGImageSourceCreateWithURL(file as CFURL, nil), CGImageSourceGetCount(src) > 0 else { return nil }
+    let count = CGImageSourceGetType(src) as String? == "public.tiff" ? CGImageSourceGetCount(src) : 1   // elsewhere the others are sizes or frames
+    var out: [CGImage] = []
+    for i in 0..<count {
+        guard let image = CGImageSourceCreateImageAtIndex(src, i, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary) else { return nil }
+        let about = CGImageSourceCopyPropertiesAtIndex(src, i, nil) as? [CFString: Any]
+        let turned = (about?[kCGImagePropertyOrientation] as? NSNumber)?.int32Value ?? 1
+        let clear = ![.none, .noneSkipFirst, .noneSkipLast].contains(image.alphaInfo)
+        guard turned != 1 || clear else { out.append(image); continue }
+        var picture = CIImage(cgImage: image).oriented(forExifOrientation: turned)
+        if clear {
+            // White under dark text, black under light: the ground its letters were drawn for.
+            let ground: CIColor = isLight(image) ? .black : .white
+            picture = picture.composited(over: CIImage(color: ground).cropped(to: picture.extent))
+        }
+        out.append(ciContext.createCGImage(picture, from: picture.extent.integral) ?? image)
+    }
+    return out
+}
+
+/// Whether what is drawn on a see-through picture is light: the mean of its colour by how solid it is.
+private func isLight(_ image: CGImage) -> Bool {
+    var px = [UInt8](repeating: 0, count: 64 * 64 * 4)
+    guard let c = CGContext(data: &px, width: 64, height: 64, bitsPerComponent: 8, bytesPerRow: 256, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+    c.draw(image, in: CGRect(x: 0, y: 0, width: 64, height: 64))
+    var light = 0.0, solid = 0.0
+    for i in stride(from: 0, to: px.count, by: 4) {
+        light += 0.3 * Double(px[i]) + 0.59 * Double(px[i + 1]) + 0.11 * Double(px[i + 2]); solid += Double(px[i + 3])
+    }
+    return solid > 0 && light / solid > 0.6
+}
+
 // MARK: self-test and cache repair
 
 func card(_ text: String, points: CGFloat, canvas: CGSize? = nil) -> CGImage {

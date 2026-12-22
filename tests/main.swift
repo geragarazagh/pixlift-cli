@@ -522,6 +522,36 @@ case "keys":
         app.run()
     }
 
+case "pages":
+    // args: a scratch folder. Pictures given as files, as a person sees them.
+    let dir = URL(fileURLWithPath: args[2])
+    func drawn(_ w: Int, _ h: Int, clear: Bool, ink: NSColor) -> CGImage {
+        let c = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                          bitmapInfo: clear ? CGImageAlphaInfo.premultipliedLast.rawValue : CGImageAlphaInfo.noneSkipLast.rawValue)!
+        if !clear { c.setFillColor(.white); c.fill(CGRect(x: 0, y: 0, width: w, height: h)) }
+        c.setFillColor(ink.cgColor); c.fill(CGRect(x: w / 4, y: h / 4, width: w / 2, height: h / 4))
+        return c.makeImage()!
+    }
+    func write(_ images: [CGImage], _ name: String, _ type: String, turned: Int = 1) -> URL {
+        let u = dir.appendingPathComponent(name)
+        let d = CGImageDestinationCreateWithURL(u as CFURL, type as CFString, images.count, nil)!
+        for i in images { CGImageDestinationAddImage(d, i, [kCGImagePropertyOrientation: turned] as CFDictionary) }
+        CGImageDestinationFinalize(d); return u
+    }
+    func corner(_ i: CGImage) -> Int { let r = NSBitmapImageRep(cgImage: i); return Int((r.colorAt(x: 1, y: 1)!.usingColorSpace(.sRGB)!.brightnessComponent * 255).rounded()) }
+    let dark = pages(of: write([drawn(400, 200, clear: true, ink: .black)], "dark.png", "public.png"))
+    check(dark?.count == 1 && corner(dark![0]) > 250, "black on nothing: a white ground")
+    let light = pages(of: write([drawn(400, 200, clear: true, ink: .white)], "light.png", "public.png"))
+    check(light.map { corner($0[0]) < 5 } ?? false, "white on nothing: a black ground")
+    let phone = pages(of: write([drawn(400, 200, clear: false, ink: .black)], "phone.jpg", "public.jpeg", turned: 6))
+    check(phone.map { $0[0].width == 200 && $0[0].height == 400 } ?? false, "a phone's photo held upright is turned")
+    let scan = pages(of: write([drawn(400, 200, clear: false, ink: .black), drawn(300, 500, clear: false, ink: .black)], "scan.tiff", "public.tiff"))
+    check(scan?.map(\.width) == [400, 300], "every page of a TIFF (\(scan?.count ?? 0))")
+    check(pages(of: dir.appendingPathComponent("none.png")) == nil, "no file: nothing")
+    check(printable("one\u{1B}]52;c;eA==\u{07}\r\ntwo\t3\n\n") == "one]52;c;eA==\ntwo\t3", "a code's payload carries no terminal commands and no last line end")
+    check(needs(Shortcut(key: kVK_ANSI_W, mods: cmdKey)) != nil && needs(Shortcut(key: kVK_ANSI_7, mods: 0)) != nil && needs(Shortcut(key: kVK_ANSI_7, mods: shiftKey)) != nil, "⌘W, 7 and ⇧7 are not keys for the whole Mac")
+    check(needs(Shortcut(key: kVK_F5, mods: 0)) == nil && needs(Shortcut(key: kVK_ANSI_7, mods: cmdKey | optionKey)) == nil && needs(Shortcut(key: kVK_Escape, mods: cmdKey)) == nil, "F5, ⌥⌘7 and ⌘Esc are")
+
 case "gate":
     // Vision's queues, without Vision. Ten requests behind two that never end: one goes in each time nothing has moved
     // for the gate's patience, never all together. And one that gives its slot back lets the next in at once.
@@ -533,12 +563,10 @@ case "gate":
         await g.enter(); await g.enter()
         let t0 = Date()
         for _ in 0..<10 { Task.detached { await g.enter(); seen.add() } }
-        try? await Task.sleep(nanoseconds: 750_000_000)
-        let n = seen.all.count
-        check(n == 2, "two stalled: one more every 0.3 s (\(n) after 0.75 s)")
-        check(seen.all.first.map { $0.timeIntervalSince(t0) > 0.25 } ?? false, "and none before")
-        try? await Task.sleep(nanoseconds: 3_000_000_000)
-        check(seen.all.count == 10, "all get in at last (\(seen.all.count))")
+        for _ in 0..<200 where seen.all.count < 10 { try? await Task.sleep(nanoseconds: 100_000_000) }   // a busy Mac is late, never early
+        let times = [t0] + seen.all, gaps = zip(times.dropFirst(), times).map { $0.timeIntervalSince($1) }
+        check(times.count == 11 && gaps.first! > 0.29, "ten behind two stalled ones all get in at last, none at once (\(times.count - 1))")
+        check(times.last!.timeIntervalSince(t0) > 2.9, "one at a time, 0.3 s each")
         let h = Gate(patience: 5)
         await h.enter(); await h.enter()
         let second = Seen()
@@ -672,6 +700,78 @@ case "tables":
     }
     sem.wait()
 
+case "portion":
+    // args: a scratch folder. The place a selection was at, read back from the picture's attribute; and the crosshair's
+    // rules without a crosshair: nothing to repeat before a selection.
+    func plist(_ v: Any) -> Data { try! PropertyListSerialization.data(fromPropertyList: v, format: .binary, options: 0) }
+    let r = CGRect(x: -1200, y: 40.5, width: 640, height: 360)
+    check(Portion.decode(plist([-1200, 40.5, 640, 360])) == r, "four numbers are a portion, left of the main display too")
+    check(Portion.decode(plist([10, 20, 0, 5])) == nil && Portion.decode(plist([1, 2, 3])) == nil && Portion.decode(plist(["1", "2", "3", "4"])) == nil
+          && Portion.decode(plist(["x": 1])) == nil && Portion.decode(Data([1, 2, 3])) == nil, "anything else is none")
+    check(Crosshair.argument(r) == "-1200,40,640,361", "screencapture's argument: \(Crosshair.argument(r))")
+    let pic = URL(fileURLWithPath: args[2]).appendingPathComponent("portion.png")
+    FileManager.default.createFile(atPath: pic.path, contents: Data([1]))
+    check(Portion.of(pic) == nil, "a picture without the attribute")
+    let value = [UInt8](plist([10, 20, 300, 200]))
+    check(setxattr(pic.path, Portion.attribute, value, value.count, 0, 0) == 0 && Portion.of(pic) == CGRect(x: 10, y: 20, width: 300, height: 200), "read back from the file")
+    let c = Crosshair()
+    c.pressedAgain { _ in check(false, "asked about a portion that was never selected"); return true }
+    check(true, "a second press with no crosshair does nothing")
+
+case "crop":
+    // Record Selected Portion: the place a selection was at, from its attribute, and what is recorded of the display.
+    func plist(_ v: Any) -> Data { try! PropertyListSerialization.data(fromPropertyList: v, format: .binary, options: 0) }
+    check(Portion.decode(plist([-1200, 40.5, 640, 360])) == CGRect(x: -1200, y: 40.5, width: 640, height: 360), "four numbers are a portion")
+    check(Portion.decode(plist([10, 20, 0, 5])) == nil && Portion.decode(plist([1, 2, 3])) == nil && Portion.decode(Data([1, 2, 3])) == nil, "anything else is none")
+    let main = CGRect(x: 0, y: 0, width: 1728, height: 1117), left = CGRect(x: -1920, y: 100, width: 1920, height: 1080)
+    let a = Crop(CGRect(x: 100, y: 50, width: 640, height: 360), on: main, scale: 2)
+    check(a.source == CGRect(x: 100, y: 50, width: 640, height: 360) && a.width == 1280 && a.height == 720, "Retina: twice the points, the same place")
+    let b = Crop(CGRect(x: -1900, y: 150, width: 301, height: 201), on: left, scale: 1)
+    check(b.source == CGRect(x: 20, y: 50, width: 302, height: 202) && b.width == 302 && b.height == 202, "a display to the left, odd sizes made even")
+    let c = Crop(CGRect(x: 1700, y: 1100, width: 28, height: 17), on: main, scale: 2)
+    check(c.width == 128 && c.height == 128 && c.source.maxX == 1728 && c.source.maxY == 1117, "a tiny one in the corner grows inwards")
+    let d = Crop(CGRect(x: -100, y: 0, width: 400, height: 300), on: main, scale: 2)
+    check(d.source == CGRect(x: 0, y: 0, width: 300, height: 300) && d.width == 600, "across two displays: the part on this one")
+    var bad = 0
+    for _ in 0..<20_000 {
+        let s = [1, 1.5, 2].randomElement()!, r = CGRect(x: .random(in: -2000...1700), y: .random(in: 0...1100), width: .random(in: 1...2500), height: .random(in: 1...1500))
+        let k = Crop(r, on: main, scale: s)
+        let inside = k.source.minX >= 0 && k.source.minY >= 0 && k.source.maxX <= main.width + 0.001 && k.source.maxY <= main.height + 0.001
+        if !inside || k.width % 2 != 0 || k.height % 2 != 0 || k.width < Crop.least || k.height < Crop.least
+            || abs(k.source.width * s - CGFloat(k.width)) > 0.001 || abs(k.source.height * s - CGFloat(k.height)) > 0.001 { bad += 1 }
+    }
+    check(bad == 0, "20 000 random portions: on the display, even, a pixel for a pixel (\(bad) not)")
+
+case "paragraphs":
+    // The lines of a wrapped paragraph become one; what its author broke stays broken. Rows made by hand: characters as
+    // wide as letterWidth says (or all alike, for a fixed-width font), a line 0.02 high, a square picture.
+    func row(_ s: String, _ n: Int, x: CGFloat = 0.1, fixed: Bool = false, gap: CGFloat = 0, paragraph: Int? = nil) -> TextRow {
+        func w(_ t: String) -> CGFloat { t.reduce(0) { $0 + (fixed ? 0.6 : letterWidth($1)) } * 0.018 }
+        return TextRow(text: s, box: CGRect(x: x, y: 0.9 - CGFloat(n) * 0.028 - gap, width: w(s), height: 0.02),
+                       firstWord: w(String(s.prefix { $0 != " " })), paragraph: paragraph)
+    }
+    func got(_ lines: [String], fixed: Bool = false) -> [String] { unwrapped(lines.enumerated().map { row($1, $0, fixed: fixed) }, aspect: 1) }
+    let wrapped = ["Pixlift copies the text you select and", "keeps every paragraph in one piece. It", "Works offline, as before."]
+    check(got(wrapped) == [wrapped.joined(separator: " ")], "a wrapped paragraph is one line, a capital at a break too")
+    check(got(["Ещё вчера съёмка шла по плану, и жёлтый", "свет держался до самого вечера."]).count == 1, "two lines in Russian")
+    let menu = ["Show items from all displays", "Minimize windows into the application icon", "Automatically hide and show the Dock"]
+    check(got(menu) == menu, "a list of settings stays a list")
+    let poem = ["the night is long and very", "cold", "the moon is over all the roofs tonight"]
+    check(got(poem) == poem, "a line that ends early was ended by its author")
+    let small = ["call the dentist about Thursday", "buy milk and bread", "book the train to Lviv for Friday", "write back"]
+    check(got(small) == small, "a list in small letters")
+    let commands = ["sudo apt install swift and friends", "sudo reboot now and then log in"]
+    check(got(commands, fixed: true) == commands, "a fixed-width font: two commands stay two")
+    let ask = ["Run this in Terminal:", "brew install geragarazagh/tap/pixlift"]
+    check(got(ask) == ask, "a line that ends in a colon")
+    let list = ["1. Open the window and pick a folder that", "you like best", "2. Press the key and select what you want"]
+    check(got(list) == ["1. Open the window and pick a folder that you like best", list[2]], "a wrapped item of a list, the next item apart")
+    let apart = [row(wrapped[0], 0), row("keeps every paragraph in one piece.", 1), row("another paragraph starts here", 2, gap: 0.02)]
+    check(unwrapped(apart, aspect: 1).count == 2, "a wider gap starts a paragraph")
+    check(unwrapped([row(wrapped[0], 0, paragraph: 1), row("keeps every paragraph", 1, paragraph: 2)], aspect: 1).count == 2, "the document reader's paragraphs stay apart")
+    check(unwrapped([row(wrapped[0], 0), TextRow(text: "a\tb")], aspect: 1).count == 2, "a table's row is never joined")
+    check(joined("a long exam-", "ple") == "a long example" && joined("из-", "за") == "из-за" && joined("кто-", "нибудь") == "кто-нибудь", "a hyphen at the break")
+
 case "parse":
     // pixlift-cli key's shortcut parser: the symbols title() prints and the words, back to the same key.
     MainActor.assumeIsolated {
@@ -683,6 +783,7 @@ case "parse":
         check(parseShortcut("ctrl+shift+F5") == Shortcut(key: kVK_F5, mods: controlKey | shiftKey), "parse ctrl+shift+F5")
         check(parseShortcut("cmd+space") == Shortcut(key: kVK_Space, mods: cmdKey), "parse cmd+space")
         check(parseShortcut("⌃⌥0") == Shortcut(key: kVK_ANSI_0, mods: controlKey | optionKey), "parse ⌃⌥0")
+        check(parseShortcut("cmd+opt++") == Shortcut(key: kVK_ANSI_Equal, mods: cmdKey | optionKey) || parseShortcut("cmd+opt++").map { $0.key != kVK_ANSI_KeypadPlus } == true, "cmd+opt++ is a key a MacBook has, not the keypad's")
         check(parseShortcut("hyper+7") == nil && parseShortcut("cmd+") == nil && parseShortcut("cmd+ab") == nil, "parse refuses junk")
     }
 

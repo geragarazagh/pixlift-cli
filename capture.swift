@@ -92,6 +92,9 @@ let nameFormat: DateFormatter = {
 
 /// "2026-11-14 05-47-12.png", or "… (2).png", "… (3).png" when taken.
 func freeName(in folder: URL, for date: Date, ext: String) -> URL {
+    // The clock of where the Mac is now: a formatter keeps the zone it was made in, and Pixlift runs for weeks.
+    NSTimeZone.resetSystemTimeZone()
+    nameFormat.timeZone = NSTimeZone.system
     let base = nameFormat.string(from: date)
     var url = folder.appendingPathComponent("\(base).\(ext)")
     var n = 2
@@ -104,9 +107,16 @@ func freeName(in folder: URL, for date: Date, ext: String) -> URL {
 
 /// Moves a finished file into a folder under a free name. On the same volume this is a rename.
 func deliver(_ temp: URL, to folder: URL, date: Date, ext: String) throws -> URL {
-    let dest = freeName(in: folder, for: date, ext: ext)
-    try FileManager.default.moveItem(at: temp, to: dest)
-    return dest
+    for _ in 0..<20 {
+        let dest = freeName(in: folder, for: date, ext: ext)
+        do {
+            try FileManager.default.moveItem(at: temp, to: dest)
+            return dest
+        } catch let e as CocoaError where e.code == .fileWriteFileExists {
+            continue   // taken between the look and the move: two `pixlift-cli screenshot` in one second
+        }
+    }
+    throw CocoaError(.fileWriteFileExists)
 }
 
 // MARK: clipboard

@@ -51,6 +51,32 @@ enum RecordingIPC {
         return base.appendingPathComponent("control.sock")
     }
 
+    /// Whether the running Pixlift records, asked of it; nil when it does not answer.
+    static func state() -> Bool? {
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var one: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        var tv = timeval(tv_sec: 2, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let size = MemoryLayout.size(ofValue: addr.sun_path)
+        guard socketURL.path.utf8.count < size else { return nil }
+        _ = withUnsafeMutablePointer(to: &addr.sun_path) { $0.withMemoryRebound(to: CChar.self, capacity: size) { strlcpy($0, socketURL.path, size) } }
+        let joined = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
+        guard joined == 0, write(fd, "state", 5) == 5 else { return nil }
+        var buf = [UInt8](repeating: 0, count: 32)
+        let n = read(fd, &buf, buf.count)
+        guard n > 0 else { return nil }
+        switch String(decoding: buf.prefix(n), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) {
+        case "recording": return true
+        case "idle": return false
+        default: return nil
+        }
+    }
+
     static func broadcast(recording: Bool) {
         DistributedNotificationCenter.default().postNotificationName(
             stateChangedNotification,
@@ -83,6 +109,9 @@ final class ControlServer: @unchecked Sendable {   // all socket and state field
 
     func start() {
         queue.async { [self] in
+            // Now, while the app on disk is the one that runs: asked first after an update had replaced it, the signature
+            // could not be read, which counts as a build with no team, and that takes a start from anybody.
+            _ = ownTeam
             let dir = (socketPath as NSString).deletingLastPathComponent
             try? FileManager.default.createDirectory(
                 atPath: dir,

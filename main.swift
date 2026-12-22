@@ -12,6 +12,11 @@
 
 import AppKit
 
+// `-key value` on the command line would stand above the stored settings: `open -n -a Pixlift --args -shot.folder …` ran a
+// second Pixlift, with this one's permissions, that saved every capture where another program chose.
+UserDefaults.standard.removeVolatileDomain(forName: UserDefaults.argumentDomain)
+UserDefaults.standard.setVolatileDomain([:], forName: UserDefaults.argumentDomain)
+
 // True when macOS counts this process as its own responsible program, so its permissions are the app's own: launched as
 // an app (`open -n -a Pixlift --args …`), as a launchd job, or with responsibility disclaimed. Run from Terminal, the
 // responsible program is Terminal and its permissions apply. The lookup is libsystem's
@@ -36,8 +41,16 @@ _ = MainActor.assumeIsolated { runPixliftCLI(args) }
 // send every capture to a pasteboard of its choosing.
 let commandLine = !answersForItself()
 // The app proper (launched as an app or by launchd), not a test run from a terminal (--pasteboard): one watched copy.
-if !commandLine { MainActor.assumeIsolated { joinLoginJob() } }
+let isJob = !commandLine && MainActor.assumeIsolated { joinLoginJob() }
 let pasteboard = commandLine && args.count > 2 && args[1] == "--pasteboard" ? NSPasteboard(name: .init(args[2])) : .general
+
+// One copy: with two every key acts twice, and the second takes the control socket from the first. (The login job has
+// just ended any other: joinLoginJob.)
+if !isJob, pasteboard == .general, let id = Bundle.main.bundleIdentifier,
+   NSRunningApplication.runningApplications(withBundleIdentifier: id).contains(where: { $0.processIdentifier != getpid() && !$0.isTerminated }) {
+    FileHandle.standardError.write(Data("Pixlift is already running.\n".utf8))
+    exit(1)
+}
 
 MainActor.assumeIsolated {
     let app = NSApplication.shared

@@ -15,9 +15,17 @@ $t names $tmp
 $t clipboard $1
 $t destinations $tmp
 $t sweep $tmp
+$t leftovers $tmp
+$t socket
+$t formats
+$t gate
+$t pages $tmp
+$t portion $tmp
+$t crop
 $t fallback $tmp $1
 $t mix $tmp/mix.wav
 $t qr
 $t tables
 $t parse
+$t paragraphs
 echo Done

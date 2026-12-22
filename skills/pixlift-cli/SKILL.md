@@ -31,9 +31,9 @@ The first capture asks for Screen Recording (macOS's own question), the first re
 
 ## Commands
 
-- `pixlift-cli status [--json]`: version, running state, where screenshots and recordings go.
+- `pixlift-cli status [--json]`: version, whether it runs, whether a recording runs, where screenshots and recordings go.
 - `pixlift-cli keys [--json]`: each action's hot key: `area`, `window`, `screen`, `record`, `text`, `colour`, `cancel-recording` (defaults ⌥⌘7, ⌥⌘8, ⌥⌘9, ⌥⌘0, ⌥⌘6, ⌥⌘5, ⌘Esc; the last works only while recording); a key held by Pixlift's sibling apps OCR or #HEX is marked «Used by …».
-- `pixlift-cli key ACTION SHORTCUT`: sets one, as `⌥⌘7` or `opt+cmd+7` (`ctrl`, `opt`/`alt`, `shift`, `cmd`; F1-F20, `space`, arrows by name). Refused: no ⌘/⌥/⌃ (except F-keys), a key another action has, macOS's own keys. The running app takes it at once.
+- `pixlift-cli key ACTION SHORTCUT`: sets one, as `⌥⌘7` or `opt+cmd+7` (`ctrl`, `opt`/`alt`, `shift`, `cmd`; F1-F20, `space`, arrows by name). Refused: no ⌘/⌥/⌃ (except F-keys), ⌘ alone with a letter or a digit, a key another action has, macOS's own keys. The running app takes it at once.
 - `pixlift-cli save screenshots|recordings desktop|none|FOLDER`: where captures are saved; FOLDER must exist and be writable. `none` needs the clipboard on.
 - `pixlift-cli clipboard screenshots|recordings on|off`: whether captures are copied. `off` is refused while saving is `none`.
 - `pixlift-cli login [on|off]`: Open at Login. Run `login on` again after `brew upgrade --greedy`, which moves the app. If macOS asks for approval, the user turns Pixlift on in System Settings > General > Login Items & Extensions.

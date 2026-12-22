@@ -55,7 +55,9 @@ enum Action: CaseIterable {
     let engine = Engine()
     let sampler = NSColorSampler()
     var samplerSession = 0
-    var interactive = false        // a crosshair or window picker of screencapture is up
+    var interactive = false {      // a crosshair or window picker of screencapture is up
+        didSet { if oldValue && !interactive && !isRecordingActive { Updates.shared.recordingStopped() } }
+    }
     let crosshair = Crosshair()
     private var selecting: Action? // whose crosshair it is: only the same key pressed again takes the last portion
     private enum RecordingState {
@@ -156,7 +158,8 @@ enum Action: CaseIterable {
     }
 
     func applicationDidFinishLaunching(_ n: Notification) {
-        Updates.shared.recording = { [weak self] in self?.isRecordingActive ?? false }
+        // An update quits the app: not under a recording, and not under a crosshair, whose picture would be lost.
+        Updates.shared.recording = { [weak self] in self.map { $0.isRecordingActive || $0.interactive } ?? false }
         Updates.shared.start()   // the daily check, silent (updates.swift)
         RecordingOrder.shared.listen()   // which recording ⌘Esc cancels when STT records too
         destinations.migrate(macOS: Destinations.macOSPrefs())   // before `launched` is set: it tells 0.1 upgraders apart
