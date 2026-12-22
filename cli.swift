@@ -3,7 +3,7 @@
 //
 //   pixlift-cli ocr FILE...                       extracts text (or QR code) from image files to stdout
 //   pixlift-cli screenshot [-o FILE] [--display N] captures a full-screen PNG (default display 1)
-//   pixlift-cli color X Y                         prints the sRGB #RRGGBB hex of the screen pixel at point (X, Y)
+//   pixlift-cli color X Y                         prints the sRGB #RRGGBB hex at screen point (X, Y)
 //   pixlift-cli status [--json]                   prints version, running state, destinations and permission status
 //   pixlift-cli keys [--json]                     each action's hot key (the window's key rows)
 //   pixlift-cli key ACTION SHORTCUT               sets one (the window's key button)
@@ -198,7 +198,7 @@ private func runScreenshot(_ args: [String], usage: String) -> Never {
     guard CGPreflightScreenCaptureAccess() else {
         pixFail("No Screen Recording permission for the terminal running \(pixliftCliName).")
     }
-    if let e = outPath.map({ URL(fileURLWithPath: $0).pathExtension.lowercased() }), e != "png" { pixFail("The screenshot is a PNG: give a name ending in .png.") }
+    if let e = outPath.map({ URL(fileURLWithPath: $0).pathExtension.lowercased() }), e != "png", !e.isEmpty { pixFail("The screenshot is a PNG: give a name ending in .png.") }
     if let outPath, FileManager.default.fileExists(atPath: outPath) { pixFail("File already exists: \(URL(fileURLWithPath: outPath).path)") }
     let temp = FileManager.default.temporaryDirectory.appendingPathComponent("pixlift-cli-\(UUID().uuidString).png")
     let p = Process()
@@ -398,6 +398,7 @@ private func pixAction(_ word: String) -> Action? {
     guard args.count <= 1 else { pixFail(usage) }
     if let word = args.first {
         guard let on = ["on": true, "off": false][word] else { pixFail(usage) }
+        let ran = pixRunning()
         do {
             if on {
                 if pixLogin.status == .requiresApproval {
@@ -428,6 +429,10 @@ private func pixAction(_ word: String) -> Action? {
             pixFail("Open at Login could not be turned \(on ? "on" : "off"): \(error.localizedDescription)")
         }
         let now = pixLogin.status == .enabled
+        if on && pixLogin.status == .requiresApproval {
+            if ran && !pixRunning() { pixOpen() }
+            pixFail("Open at Login waits for approval: System Settings > General > Login Items & Extensions, turn Pixlift on.")
+        }
         guard now == on else { pixFail("Open at Login is still \(now ? "on" : "off").") }
     }
     print("openAtLogin: \(pixLogin.status == .enabled ? "yes" : "no")")
