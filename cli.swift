@@ -198,6 +198,7 @@ private func runScreenshot(_ args: [String], usage: String) -> Never {
     guard CGPreflightScreenCaptureAccess() else {
         pixFail("No Screen Recording permission for the terminal running \(pixliftCliName).")
     }
+    if let e = outPath.map({ URL(fileURLWithPath: $0).pathExtension.lowercased() }), e != "png" { pixFail("The screenshot is a PNG: give a name ending in .png.") }
     if let outPath, FileManager.default.fileExists(atPath: outPath) { pixFail("File already exists: \(URL(fileURLWithPath: outPath).path)") }
     let temp = FileManager.default.temporaryDirectory.appendingPathComponent("pixlift-cli-\(UUID().uuidString).png")
     let p = Process()
@@ -280,7 +281,8 @@ private func runScreenshot(_ args: [String], usage: String) -> Never {
             "version": version,
             "running": running,
             "recording": recording.map { $0 as Any } ?? NSNull(),
-            "screenAccess": screenAccess,
+            "terminalScreenAccess": screenAccess,
+            "screenAccess": screenAccess,   // its old name, kept for scripts that read it
             "microphoneAccess": micStatus,
             "screenshots": destDict(shot),
             "recordings": destDict(video),
@@ -487,7 +489,7 @@ private func pixAction(_ word: String) -> Action? {
     let usage = """
     Usage: \(pixliftCliName) ocr FILE...                          extracts text (or QR code) from image files
            \(pixliftCliName) screenshot [-o FILE] [--display N]   saves a full-screen PNG and prints its path
-           \(pixliftCliName) color X Y                            prints sRGB #RRGGBB of the screen pixel at (X, Y)
+           \(pixliftCliName) color X Y                            prints sRGB #RRGGBB at screen point (X, Y): points, not pixels
            \(pixliftCliName) status [--json]                      prints version, running state and destinations
            \(pixliftCliName) keys [--json]                        prints each action's hot key
            \(pixliftCliName) key ACTION SHORTCUT                  sets one: area, window, screen, record, record-portion, text, colour,

@@ -41,7 +41,7 @@ The first capture asks for Screen Recording (macOS's own question), the first re
 - `pixlift-cli update`: check for an update now (Pixlift must be running, else exit 1); a found one installs and Pixlift restarts by itself. While a recording runs, it says the update is downloaded and returns at once; the install waits for the recording to end. It also checks daily on its own.
 - `pixlift-cli ocr FILE...`: text (or a QR payload) from image files. Needs no permission. Several files: each result starts with `==> FILE <==`; an unreadable file goes to stderr and the exit code is 1. One line per line of text; on macOS 26 and later a table comes out one row per line with its cells separated by tabs (an empty cell inside a row keeps its tab; trailing empty cells and wholly empty columns are dropped), and a label and its value side by side (a receipt's item and price) are one line joined by a tab.
 - `pixlift-cli screenshot [-o FILE] [--display N]`: a full-screen PNG; prints its path. Needs Screen Recording for the terminal.
-- `pixlift-cli color X Y`: the sRGB `#RRGGBB` of a screen point. Needs Screen Recording for the terminal.
+- `pixlift-cli color X Y`: the sRGB `#RRGGBB` at a screen point, counted from the top left of the main display; on a Retina screen a coordinate read off a screenshot is in pixels, so halve it. Needs Screen Recording for the terminal.
 - `pixlift-cli --version`, `--help`. Unknown flags exit 1.
 
 ## Customizing & rebuilding from source
