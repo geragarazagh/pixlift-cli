@@ -940,20 +940,27 @@ func distance(_ a: [Character], _ b: [Character]) -> Int {
 }
 
 // Lines for the self-test, one for each model; a model this system's Vision lacks is left out.
-let cardText: String = {
+// Four to a card: macOS 27.3 leaves the Korean line out of eight scripts on one card at 13 pt, and reads it with three
+// others. That is this Vision and no bad compile, but the app compiled the model three times and warned at every launch
+// (2026-12-22; OCR.app's e30af96).
+let cardTexts: [String] = {
     let scripts = Set(visionLanguages().compactMap { $0.split(separator: "-").dropFirst().first.map(String.init) })
     let others = [("Jpan", "今日は天気がとても良いので公園を散歩しました。"), ("Kore", "오늘 날씨가 정말 좋아서 공원을 산책했습니다."),
                   ("Thai", "วันนี้อากาศดีมาก เราจึงไปเดินเล่นในสวน"), ("Arab", "الطقس جميل جدا اليوم لذلك ذهبنا إلى الحديقة."),
                   ("Deva", "आज मौसम बहुत अच्छा है इसलिए हम घूमने गए।")]
     return (["Ещё вчера съёмка шла по плану, жёлтый свет.", "Їжак ґречно просив у бджоли ще трохи меду.",
-             "The quick brown fox jumps over the lazy dog."] + others.filter { scripts.contains($0.0) }.map(\.1)).joined(separator: "\n")
+             "The quick brown fox jumps over the lazy dog."] + others.filter { scripts.contains($0.0) }.map(\.1)).chunks(of: 4).map { $0.joined(separator: "\n") }
 }()
+
+extension Array {
+    func chunks(of n: Int) -> [[Element]] { stride(from: 0, to: count, by: n).map { Array(self[$0..<Swift.min($0 + n, count)]) } }
+}
 
 // Returns nil when Vision reads the card right, else a description of what went wrong.
 func selfTest() async -> String? {
     // Two ordinary sizes. A card of small text on a whole empty screen was tried too: Vision itself misreads
     // it on macOS 13 and 15 (measured), so it warned at every launch about nothing.
-    let cases = [(cardText, card(cardText, points: 13)), (cardText, card(cardText, points: 20))]
+    let cases = [13.0, 20.0].flatMap { points in cardTexts.map { ($0, card($0, points: points)) } }
     for (n, (text, img)) in cases.enumerated() {
         let want = Array(text.replacingOccurrences(of: "\n", with: " "))
         let count = text.split(separator: "\n").count
@@ -1014,7 +1021,7 @@ actor Engine {
         }
         // The document reader compiles its own model on first use (tables and columns); now, not on the first copy.
         // Before macOS 26 there is none, and no card is drawn for it.
-        if #available(macOS 26, *) { _ = await layout(of: card(cardText, points: 13)) }
+        if #available(macOS 26, *) { _ = await layout(of: card(cardTexts[0], points: 13)) }
         ready = true
         visionLimit = 20
     }
