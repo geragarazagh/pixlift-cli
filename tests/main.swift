@@ -8,7 +8,7 @@ let args = CommandLine.arguments
 nonisolated(unsafe) var failures = 0
 // One defaults suite for every settings test, emptied before each use and deleted at the end: a suite per case left a
 // plist per case and run in ~/Library/Preferences (removePersistentDomain empties a domain, its file stays).
-let suite = "pixlift-tests-settings-\(getpid())"   // by process: test groups may run side by side
+let suite = "pixlift-tests-settings"
 func freshDefaults() -> UserDefaults {
     let d = UserDefaults(suiteName: suite)!
     d.removePersistentDomain(forName: suite)
