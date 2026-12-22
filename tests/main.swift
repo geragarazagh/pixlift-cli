@@ -205,21 +205,30 @@ case "leftovers":
     check(MovieFile.temporary().lastPathComponent.hasPrefix("\(MovieFile.prefix)\(getpid())-"), "a new movie is named with its process id")
     check(!MovieFile.temporary().path.hasPrefix(tmp.path), "and lies outside the temporary folder, which macOS empties when it starts")
     // The same id on a program started after the movie was made (the Mac was restarted): a leftover.
-    try! FileManager.default.setAttributes([.creationDate: Date().addingTimeInterval(-3600)], ofItemAtPath: live.path)
-    check(!MovieFile.ownerAlive(live), "a movie older than the program that has its id now is a leftover")
-    try! FileManager.default.setAttributes([.creationDate: Date()], ofItemAtPath: live.path)
+    check(!MovieFile.ownerAlive(live, touched: Date().addingTimeInterval(-3600)), "a movie older than the program that has its id now is a leftover")
     // Two copies recovering at once: one gets the movie.
     let taken = MovieFile.claim(mine)
     check(taken != nil && MovieFile.claim(mine) == nil && FileManager.default.fileExists(atPath: taken!.path), "only one copy can take a leftover")
-    // Half a copy on another disk goes with its process; a live one's and a person's own files stay.
+    // Taken long after it was made, by a copy that began later: still that copy's (the rename counts, not the age).
+    let old = tmp.appendingPathComponent("\(MovieFile.prefix)99999-\(UUID().uuidString).mov")
+    FileManager.default.createFile(atPath: old.path, contents: Data([1]))
+    try! FileManager.default.setAttributes([.creationDate: Date().addingTimeInterval(-3600)], ofItemAtPath: old.path)
+    let mineNow = MovieFile.claim(old)!, asLive = MovieFile.folder.appendingPathComponent("\(MovieFile.prefix)\(sleeper.processIdentifier)-\(UUID().uuidString).mov")
+    try! FileManager.default.moveItem(at: mineNow, to: asLive)
+    check(MovieFile.ownerAlive(asLive) && MovieFile.created(asLive).timeIntervalSinceNow < -3000, "a leftover taken by a running copy is that copy's, and keeps its date")
+    // Half a copy on another disk goes at the next launch; a person's own file of such a path does not.
     let away = URL(fileURLWithPath: args[2]).appendingPathComponent("away"); try! FileManager.default.createDirectory(at: away, withIntermediateDirectories: true)
-    let half = away.appendingPathComponent(".pixlift-\(getpid())-x.mp4"), going = away.appendingPathComponent(".pixlift-\(sleeper.processIdentifier)-x.mp4"), own = away.appendingPathComponent("pixlift-1-notes.mp4")
-    for u in [half, going, own] { FileManager.default.createFile(atPath: u.path, contents: Data([1])) }
-    MovieFile.removeHalfCopies(in: away)
-    check(!FileManager.default.fileExists(atPath: half.path) && FileManager.default.fileExists(atPath: going.path) && FileManager.default.fileExists(atPath: own.path), "half a copy goes, a running one and other files stay")
+    let d = freshDefaults(), half = away.appendingPathComponent(".pixlift-1-x.mp4"), own = away.appendingPathComponent("notes.mp4")
+    for (u, stays) in [(half, false), (own, true)] {
+        FileManager.default.createFile(atPath: u.path, contents: Data([1])); d.set(u.path, forKey: "halfCopy")
+        MovieFile.removeHalfCopy(d)
+        check(FileManager.default.fileExists(atPath: u.path) == stays, stays ? "another file is left alone" : "half a copy goes")
+    }
+    dropDefaults()
+    check(MovieFile.oursByName(tmp.appendingPathComponent("ocr-\(UUID().uuidString).png")) && !MovieFile.oursByName(tmp.appendingPathComponent("ocr-page1.png")), "only pictures this app named are cleared away")
     sleeper.terminate(); sleeper.waitUntilExit()
     check(Set(MovieFile.leftovers().map(\.lastPathComponent)).contains(live.lastPathComponent), "its process gone, the movie is a leftover")
-    for u in [live, link, mine, taken!] { try? FileManager.default.removeItem(at: u) }
+    for u in [live, link, mine, taken!, asLive] { try? FileManager.default.removeItem(at: u) }
 
 case "socket":
     // A command written a moment after the connection is still answered (accept() passed O_NONBLOCK on, and a late
@@ -539,17 +548,19 @@ case "pages":
         CGImageDestinationFinalize(d); return u
     }
     func corner(_ i: CGImage) -> Int { let r = NSBitmapImageRep(cgImage: i); return Int((r.colorAt(x: 1, y: 1)!.usingColorSpace(.sRGB)!.brightnessComponent * 255).rounded()) }
-    let dark = pages(of: write([drawn(400, 200, clear: true, ink: .black)], "dark.png", "public.png"))
+    let dark = pages(of: write([drawn(400, 200, clear: true, ink: .black)], "dark.png", "public.png")).map(Array.init)
     check(dark?.count == 1 && corner(dark![0]) > 250, "black on nothing: a white ground")
-    let light = pages(of: write([drawn(400, 200, clear: true, ink: .white)], "light.png", "public.png"))
+    let light = pages(of: write([drawn(400, 200, clear: true, ink: .white)], "light.png", "public.png")).map(Array.init)
     check(light.map { corner($0[0]) < 5 } ?? false, "white on nothing: a black ground")
-    let phone = pages(of: write([drawn(400, 200, clear: false, ink: .black)], "phone.jpg", "public.jpeg", turned: 6))
+    let phone = pages(of: write([drawn(400, 200, clear: false, ink: .black)], "phone.jpg", "public.jpeg", turned: 6)).map(Array.init)
     check(phone.map { $0[0].width == 200 && $0[0].height == 400 } ?? false, "a phone's photo held upright is turned")
-    let scan = pages(of: write([drawn(400, 200, clear: false, ink: .black), drawn(300, 500, clear: false, ink: .black)], "scan.tiff", "public.tiff"))
+    let scan = pages(of: write([drawn(400, 200, clear: false, ink: .black), drawn(300, 500, clear: false, ink: .black)], "scan.tiff", "public.tiff")).map(Array.init)
     check(scan?.map(\.width) == [400, 300], "every page of a TIFF (\(scan?.count ?? 0))")
+    let sizes = pages(of: write([drawn(400, 200, clear: false, ink: .black), drawn(800, 400, clear: false, ink: .black), drawn(300, 500, clear: false, ink: .black)], "sizes.tiff", "public.tiff")).map(Array.init)
+    check(sizes?.map(\.width) == [400, 300], "the same picture in two sizes is one page")
     check(pages(of: dir.appendingPathComponent("none.png")) == nil, "no file: nothing")
-    check(printable("one\u{1B}]52;c;eA==\u{07}\r\ntwo\t3\n\n") == "one]52;c;eA==\ntwo\t3", "a code's payload carries no terminal commands and no last line end")
-    check(needs(Shortcut(key: kVK_ANSI_W, mods: cmdKey)) != nil && needs(Shortcut(key: kVK_ANSI_7, mods: 0)) != nil && needs(Shortcut(key: kVK_ANSI_7, mods: shiftKey)) != nil, "⌘W, 7 and ⇧7 are not keys for the whole Mac")
+    check(printable("one\u{1B}]52;c;eA==\u{07}\r\ntwo\t3\n\n") == "one]52;c;eA==\ntwo\t3", "a code's payload carries no terminal commands and no empty end")
+    check(needs(Shortcut(key: kVK_ANSI_W, mods: cmdKey)) != nil && needs(Shortcut(key: kVK_Delete, mods: cmdKey)) != nil && needs(Shortcut(key: kVK_ANSI_7, mods: 0)) != nil && needs(Shortcut(key: kVK_ANSI_7, mods: shiftKey)) != nil, "⌘W, 7 and ⇧7 are not keys for the whole Mac")
     check(needs(Shortcut(key: kVK_F5, mods: 0)) == nil && needs(Shortcut(key: kVK_ANSI_7, mods: cmdKey | optionKey)) == nil && needs(Shortcut(key: kVK_Escape, mods: cmdKey)) == nil, "F5, ⌥⌘7 and ⌘Esc are")
 
 case "gate":
@@ -567,6 +578,12 @@ case "gate":
         let times = [t0] + seen.all, gaps = zip(times.dropFirst(), times).map { $0.timeIntervalSince($1) }
         check(times.count == 11 && gaps.first! > 0.29, "ten behind two stalled ones all get in at last, none at once (\(times.count - 1))")
         check(times.last!.timeIntervalSince(t0) > 2.9, "one at a time, 0.3 s each")
+        // Two stalled for good: the one let in past them hands its slot on, so the line moves at once after it.
+        let v = Gate(patience: 0.3), quick = Seen(), v0 = Date()
+        await v.enter(); await v.enter()
+        for _ in 0..<10 { Task.detached { await v.enter(); quick.add(); await v.leave() } }
+        for _ in 0..<100 where quick.all.count < 10 { try? await Task.sleep(nanoseconds: 50_000_000) }
+        check(quick.all.count == 10 && Date().timeIntervalSince(v0) < 2.5, "ten quick ones behind two stalled: one wait, not ten")
         let h = Gate(patience: 5)
         await h.enter(); await h.enter()
         let second = Seen()

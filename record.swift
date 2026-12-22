@@ -28,61 +28,66 @@ enum MovieFile {
     /// Where a recording is written until it is delivered, and kept when no place takes it: beside control.sock. Not the
     /// temporary folder (until 2026-12-22): macOS empties that when it starts, so a power cut or a restart took the whole
     /// recording, not its last ten seconds. Left out of Time Machine: a movie being written is worth nothing there.
-    static let folder: URL = {
-        var u = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Pixlift", isDirectory: true)
-            .appendingPathComponent("Recordings", isDirectory: true)
-        try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        var v = URLResourceValues(); v.isExcludedFromBackup = true
-        try? u.setResourceValues(v)
-        return u
-    }()
+    static let folder = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Pixlift/Recordings", isDirectory: true)
 
     /// A new movie for a recording, named with this process's id so that another Pixlift starting meanwhile
     /// (open -n, a test copy) leaves a live recording alone (security pass 2026-12-14: it converted and deleted it).
     static func temporary() -> URL {
-        folder.appendingPathComponent("\(prefix)\(getpid())-\(UUID().uuidString).mov")
+        if !FileManager.default.fileExists(atPath: folder.path) {   // each time: a cleaner may take it while Pixlift runs
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            var u = folder, v = URLResourceValues(); v.isExcludedFromBackup = true
+            try? u.setResourceValues(v)
+        }
+        return folder.appendingPathComponent("\(prefix)\(getpid())-\(UUID().uuidString).mov")
     }
 
     /// The process a movie belongs to is still running: its recording is not a leftover. Names without an id (before
-    /// 2026-12-14) count as left over, and so does a movie older than the process that has its id now: ids start over
-    /// when the Mac does.
-    static func ownerAlive(_ url: URL) -> Bool {
-        let name = url.lastPathComponent
-        let rest = name.dropFirst(name.hasPrefix(".") ? prefix.count + 1 : prefix.count)
+    /// 2026-12-14) count as left over, and so does a movie last written or renamed (claim) before the process that has its
+    /// id now began: ids start over when the Mac does.
+    static func ownerAlive(_ url: URL, touched: Date? = nil) -> Bool {
+        let rest = url.lastPathComponent.dropFirst(prefix.count)
         guard let dash = rest.firstIndex(of: "-"), let pid = Int32(rest[..<dash]), pid > 1, pid != getpid() else { return false }
         guard kill(pid, 0) == 0 || errno == EPERM else { return false }
         var info = kinfo_proc(), size = MemoryLayout<kinfo_proc>.stride
         var mib = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
         guard sysctl(&mib, 4, &info, &size, nil, 0) == 0, size > 0 else { return true }
-        let began = Double(info.kp_proc.p_starttime.tv_sec)
-        return began <= created(url).timeIntervalSince1970 + 2   // two seconds: a clock set right in between
+        var st = stat()
+        guard lstat(url.path, &st) == 0 else { return true }
+        let last = touched?.timeIntervalSince1970 ?? Double(st.st_ctimespec.tv_sec)
+        return Double(info.kp_proc.p_starttime.tv_sec) <= last + 2   // two seconds: a clock set right in between
     }
 
     /// Takes a leftover for this process by giving it its own id: of two copies started at once only one can, the other
     /// goes on to the next. Nil when it is gone. Half a conversion beside it goes.
     static func claim(_ url: URL) -> URL? {
-        let own = folder.appendingPathComponent("\(prefix)\(getpid())-\(UUID().uuidString).\(url.pathExtension)")
+        let own = temporary().deletingPathExtension().appendingPathExtension(url.pathExtension)
         guard (try? FileManager.default.moveItem(at: url, to: own)) != nil else { return nil }
         if url.pathExtension == "mov" { try? FileManager.default.removeItem(at: url.deletingPathExtension().appendingPathExtension("mp4")) }
         return own
     }
 
-    /// Copies that `bring` was making when Pixlift was killed or the disk went away: hidden files of a dead process.
-    static func removeHalfCopies(in folder: URL) {
-        for f in (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.creationDateKey])) ?? []
-        where f.lastPathComponent.hasPrefix("." + prefix) && ["mov", "mp4", "png"].contains(f.pathExtension) && plainOwnFile(f) && !ownerAlive(f) {
-            try? FileManager.default.removeItem(at: f)
-        }
+    /// The copy `bring` was making when Pixlift was killed or the disk went away: its path is written down before it starts.
+    /// The folder is not searched for it: a look into the Desktop at launch would have macOS ask a new person for access.
+    static func removeHalfCopy(_ d: UserDefaults = .standard) {
+        guard let path = d.string(forKey: "halfCopy") else { return }
+        let f = URL(fileURLWithPath: path)
+        if f.lastPathComponent.hasPrefix("." + prefix), plainOwnFile(f) { try? FileManager.default.removeItem(at: f) }
+        if !FileManager.default.fileExists(atPath: path), isFolder(f.deletingLastPathComponent().path) { d.removeObject(forKey: "halfCopy") }   // else its disk is not here yet
     }
 
     /// Pictures of the screen that a quit or a crash left in the temporary folder between the capture and its delivery.
     static func removeOldPictures() {
         let dir = FileManager.default.temporaryDirectory
         for f in (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.creationDateKey])) ?? []
-        where f.pathExtension == "png" && (f.lastPathComponent.hasPrefix(prefix) || f.lastPathComponent.hasPrefix("ocr-"))
-            && plainOwnFile(f) && Date().timeIntervalSince(created(f)) > 3600 {
+        where f.pathExtension == "png" && oursByName(f) && plainOwnFile(f) && Date().timeIntervalSince(created(f)) > 3600 {
             try? FileManager.default.removeItem(at: f)
         }
+    }
+
+    /// «pixlift-UUID» or «ocr-UUID», as this app names them: the folder is every program's.
+    static func oursByName(_ f: URL) -> Bool {
+        let n = f.deletingPathExtension().lastPathComponent
+        return [prefix, "ocr-"].contains { n.hasPrefix($0) && UUID(uuidString: String(n.dropFirst($0.count))) != nil }
     }
 
     /// Copies the movie's samples unchanged into an MP4 beside it (no re-encoding: a disk copy's time) with the index at
@@ -131,9 +136,10 @@ enum MovieFile {
             guard let from = disk(file), let to = disk(folder), !from.isEqual(to) else { return nil }
             let near = folder.appendingPathComponent("." + file.lastPathComponent)
             try? FileManager.default.removeItem(at: near)   // what an earlier try left there: the copy refuses a name that is taken
+            UserDefaults.standard.set(near.path, forKey: "halfCopy")
             do { try FileManager.default.copyItem(at: file, to: near) } catch {
                 try? FileManager.default.removeItem(at: near)
-                throw error
+                throw error   // the note stays: with the disk gone the half copy may still be on it
             }
             return near
         }.value
@@ -511,6 +517,7 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
         var stopping = false
         var streamEnded = false
         private var writerFailed = false
+        private var silenced = false   // ended by itself: no microphone comes back on
         var stats = RecordingStats()
 
         init(
@@ -606,7 +613,7 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
         // MARK: the microphone unplugged (on `queue`)
 
         private func microphoneGone(_ id: String) {
-            guard !stopping, let session = mic,
+            guard !stopping, !silenced, let session = mic,
                   let old = session.inputs.compactMap({ $0 as? AVCaptureDeviceInput }).first(where: { $0.device.uniqueID == id }) else { return }
             session.beginConfiguration()
             session.removeInput(old)
@@ -617,7 +624,7 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
 
         /// macOS may need a moment to settle on another default input: asked again every half second, ten times.
         private func takeDefaultMicrophone(tries: Int) {
-            guard !stopping, let session = mic, session.inputs.isEmpty else { return }
+            guard !stopping, !silenced, let session = mic, session.inputs.isEmpty else { return }
             if let device = AVCaptureDevice.default(for: .audio), device.isConnected,
                let input = try? AVCaptureDeviceInput(device: device), session.canAddInput(input) {
                 session.beginConfiguration()
@@ -708,6 +715,7 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
         /// The recording ended by itself: the microphone goes off now, not when the app gets to stop(), which waits for the
         /// main thread and so for an open alert. After the current buffer: this may run inside the session's own callback.
         private func silence() {
+            silenced = true
             queue.async { self.mic?.stopRunning() }
         }
     }

@@ -39,7 +39,7 @@ func alnum(_ lines: [Line]) -> Int {
     lines.map(\.text).joined().unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }.count
 }
 
-// No cached intermediates, and the caches cleared after each press (Engine.run): a 12 000 px picture upscaled 1.5 x left
+// No cached intermediates, and the caches cleared after each press (Engine.text): a 12 000 px picture upscaled 1.5 x left
 // Core Image's buffers behind, and the app sat at 750 MB-1.5 GB after a burst of captures (OCR.app, stress matrix 2026-11-27).
 let ciContext = CIContext(options: [.cacheIntermediates: false])
 
@@ -57,13 +57,12 @@ func upscaled(_ image: CGImage, _ scale: CGFloat) -> CGImage {
 final class VisionQueue: @unchecked Sendable {   // everything below is read and written under `lock`
     static let shared = VisionQueue()
     private let lock = NSLock()
-    private let limit: Double?
+    private let limit: Double
     private var queue = DispatchQueue(label: "vision")
     private var waiting: [(id: Int, run: () -> Void, fail: (Error) -> Void)] = []
     private var current: Int?
     private var last = 0
-    /// Nil: visionLimit, and never more than the two minutes.
-    init(limit: Double? = nil) { self.limit = limit }
+    init(limit: Double = 120) { self.limit = limit }
 
     func run<T>(_ work: @escaping () throws -> T) async throws -> T {
         try await withCheckedThrowingContinuation { c in
@@ -84,7 +83,7 @@ final class VisionQueue: @unchecked Sendable {   // everything below is read and
         queue.async(execute: job.run)
         // Only the id and the failure wait here: the whole job held its picture for the two minutes, 180 MB a screen.
         let id = job.id, fail = job.fail
-        DispatchQueue.global().asyncAfter(deadline: .now() + (limit ?? min(120, Double(visionLimit)))) {
+        DispatchQueue.global().asyncAfter(deadline: .now() + limit) {
             guard self.ended(id, stuck: true) else { return }
             fail(NSError(domain: "Vision", code: 1, userInfo: [NSLocalizedDescriptionKey: "Vision did not answer"]))
         }
@@ -110,8 +109,9 @@ func onVisionQueue<T>(_ work: @escaping () throws -> T) async throws -> T { try 
 /// wide as the Mac has cores, and then all of them hang for good: measured on 4 cores on macOS 13 and
 /// 15, never seen on 12. So never more than two at a time, on any Mac.
 actor Gate {
-    // A stalled request keeps its slot, so when nothing has moved for 15 s the first one waiting enters however full it
-    // looks: one, and the next only after another 15 s with nothing moving. (Each waiting request had 15 s of its own:
+    // A slow request keeps its slot until it is given up (throughGate), so when nothing has moved for 15 s the first one
+    // waiting enters however full it looks: one, and the next only after another 15 s with nothing moving, or when that
+    // one leaves. (Each waiting request had 15 s of its own:
     // the dozen tiles of a large picture, queued together, all went in together, the very crowd the gate is against.)
     private let patience: Double
     private var free = 2
@@ -128,11 +128,11 @@ actor Gate {
             Task { await self.watch(id) }
         }
     }
-    // One let in past a full gate takes a slot too, so `free` goes below 0 and its leave() gives back only
-    // what it took; before, each one added a slot for good and the gate widened past two with every slow model.
+    // One let in past a full gate takes a slot too, so `free` goes below 0; whoever leaves hands its slot on, and with
+    // nobody waiting gives it back, so the gate is two wide again once the line is empty.
     func leave() {
         moved = .now()
-        if waiting.isEmpty || free < 0 { free += 1 } else { waiting.removeFirst().go.resume() }
+        if waiting.isEmpty { free += 1 } else { waiting.removeFirst().go.resume() }
     }
     private func watch(_ id: Int) async {
         while waiting.contains(where: { $0.id == id }) {
@@ -157,7 +157,8 @@ nonisolated(unsafe) var visionLimit: UInt64 = 300
 
 /// One Vision request through the gate, given up after visionLimit seconds; the time runs from its turn, not from its
 /// place in the line, or the last tiles of a large picture ran out of time before they began and their text was missing
-/// without a word. One given up still holds its slot until it ends.
+/// without a word. One given up gives its slot back then: Vision stalls for good now and then, and two such requests left
+/// every later one waiting its 15 s until the app was started again.
 func throughGate<T: Sendable>(_ work: @escaping @Sendable () async throws -> T) async throws -> T {
     await gate.enter()
     let limit = visionLimit
@@ -166,17 +167,15 @@ func throughGate<T: Sendable>(_ work: @escaping @Sendable () async throws -> T) 
         Task.detached {
             let r: Result<T, Error>
             do { r = .success(try await work()) } catch { r = .failure(error) }
-            await gate.leave()
-            if once.first() { c.resume(with: r) }
+            if once.first() { await gate.leave(); c.resume(with: r) }
         }
         Task.detached {
             try? await Task.sleep(nanoseconds: limit * 1_000_000_000)
-            if once.first() { c.resume(throwing: VisionStalled()) }
+            if once.first() { await gate.leave(); c.resume(throwing: VisionStalled()) }
         }
     }
 }
 
-/// `language` nil: Vision detects it, line by line. Otherwise that language's model reads everything.
 
 final class Once: @unchecked Sendable {
     private let lock = NSLock()
@@ -184,6 +183,7 @@ final class Once: @unchecked Sendable {
     func first() -> Bool { lock.lock(); defer { lock.unlock() }; defer { done = true }; return !done }
 }
 
+/// `language` nil: Vision detects it, line by line. Otherwise that language's model reads everything.
 func read(_ image: CGImage, language: String? = nil) async throws -> [Line] {
     if #available(macOS 15, *) { return try await throughGate { try await readNow(image, language: language) } }
     return try await onVisionQueue {   // a limit of its own (VisionQueue)
@@ -802,11 +802,11 @@ func barcodes(_ image: CGImage) async -> [String] {
 }
 
 /// A code's payload is somebody else's text that nobody has read: without control characters, which a terminal would obey
-/// (`pixlift-cli ocr`), and without the line end that would run it when pasted into one. Line ends inside stay (a contact
-/// card, a calendar event).
+/// (`pixlift-cli ocr`), and with no empty end. Its line ends stay, one kind of them (a contact card, a calendar event).
 func printable(_ payload: String) -> String {
-    let kept = payload.unicodeScalars.filter { $0 == "\n" || $0 == "\t" || $0.properties.generalCategory != .control }
-    return String(String.UnicodeScalarView(kept)).trimmingCharacters(in: .newlines)
+    let lines = payload.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+    let kept = lines.unicodeScalars.filter { $0 == "\n" || $0 == "\t" || $0.properties.generalCategory != .control }
+    return String(String.UnicodeScalarView(kept)).trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
 // MARK: cleanup of Vision's typical slips
@@ -866,27 +866,38 @@ func textFor(_ image: CGImage) async throws -> String {
 // MARK: pictures from files
 
 /// The pictures in a file as a person sees them: every page of a TIFF (a scan, a fax), turned as the camera was held, and
-/// with nothing see-through, which Vision takes for black. Nil when the file is no picture. (Half a file cannot be told from
-/// a whole one: ImageIO calls both complete, measured 2026-12-22 on PNG, JPEG and HEIC.)
-func pages(of file: URL) -> [CGImage]? {
-    guard let src = CGImageSourceCreateWithURL(file as CFURL, nil), CGImageSourceGetCount(src) > 0 else { return nil }
+/// with nothing see-through, which Vision takes for black; one at a time, since a long scan's do not fit in memory
+/// together. Nil when the file is no picture; a page that cannot be read is passed over. (Half a file cannot be told from a
+/// whole one: ImageIO calls both complete, measured 2026-12-22 on PNG, JPEG and HEIC.)
+func pages(of file: URL) -> AnySequence<CGImage>? {
+    guard let src = CGImageSourceCreateWithURL(file as CFURL, nil), CGImageSourceGetCount(src) > 0,
+          CGImageSourceCreateImageAtIndex(src, 0, nil) != nil else { return nil }
     let count = CGImageSourceGetType(src) as String? == "public.tiff" ? CGImageSourceGetCount(src) : 1   // elsewhere the others are sizes or frames
-    var out: [CGImage] = []
-    for i in 0..<count {
-        guard let image = CGImageSourceCreateImageAtIndex(src, i, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary) else { return nil }
-        let about = CGImageSourceCopyPropertiesAtIndex(src, i, nil) as? [CFString: Any]
-        let turned = (about?[kCGImagePropertyOrientation] as? NSNumber)?.int32Value ?? 1
-        let clear = ![.none, .noneSkipFirst, .noneSkipLast].contains(image.alphaInfo)
-        guard turned != 1 || clear else { out.append(image); continue }
-        var picture = CIImage(cgImage: image).oriented(forExifOrientation: turned)
-        if clear {
-            // White under dark text, black under light: the ground its letters were drawn for.
-            let ground: CIColor = isLight(image) ? .black : .white
-            picture = picture.composited(over: CIImage(color: ground).cropped(to: picture.extent))
-        }
-        out.append(ciContext.createCGImage(picture, from: picture.extent.integral) ?? image)
+    // A TIFF holds sizes too (a picture at 1x and 2x, smaller copies): the same shape in other pixels is the same page.
+    let indices = (0..<count).filter { i in
+        let p = CGImageSourceCopyPropertiesAtIndex(src, i, nil) as? [CFString: Any]
+        guard let w = p?[kCGImagePropertyPixelWidth] as? CGFloat, let h = p?[kCGImagePropertyPixelHeight] as? CGFloat, w > 0, h > 0 else { return true }
+        let first = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
+        let fw = first?[kCGImagePropertyPixelWidth] as? CGFloat ?? 0, fh = first?[kCGImagePropertyPixelHeight] as? CGFloat ?? 1
+        let copy = i > 0 && abs(w - fw) > 1 && abs(w / h - fw / fh) < 0.01 * w / h
+        return !copy
     }
-    return out
+    return AnySequence(indices.lazy.compactMap { page(src, $0) })
+}
+
+private func page(_ src: CGImageSource, _ i: Int) -> CGImage? {
+    guard let image = CGImageSourceCreateImageAtIndex(src, i, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary) else { return nil }
+    let about = CGImageSourceCopyPropertiesAtIndex(src, i, nil) as? [CFString: Any]
+    let turned = (about?[kCGImagePropertyOrientation] as? NSNumber)?.int32Value ?? 1
+    let clear = ![.none, .noneSkipFirst, .noneSkipLast].contains(image.alphaInfo)
+    guard turned != 1 || clear else { return image }
+    var picture = CIImage(cgImage: image).oriented(forExifOrientation: turned)
+    if clear {
+        // White under dark text, black under light: the ground its letters were drawn for.
+        let ground: CIColor = isLight(image) ? .black : .white
+        picture = picture.composited(over: CIImage(color: ground).cropped(to: picture.extent))
+    }
+    return ciContext.createCGImage(picture, from: picture.extent.integral) ?? image
 }
 
 /// Whether what is drawn on a see-through picture is light: the mean of its colour by how solid it is.

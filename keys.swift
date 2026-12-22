@@ -134,11 +134,12 @@ func storedShortcut(_ a: Action, _ d: UserDefaults) -> Shortcut {
 }
 
 /// Why this cannot be a key for the whole Mac, nil when it can. A plain letter or Shift + letter would stop typing that
-/// letter everywhere (F-keys type nothing); ⌘ with a letter or a digit alone is every app's own (⌘W, ⌘C).
+/// letter everywhere (F-keys type nothing); ⌘ alone with any other key is every app's own (⌘C, ⌘⌫, ⌘↩, ⌘←). ⌘Esc is the
+/// default of Cancel Recording.
 func needs(_ s: Shortcut) -> String? {
     if functionKeys[s.key] != nil { return nil }
     if s.mods & (cmdKey | optionKey | controlKey) == 0 { return L("Needs ⌘, ⌥ or ⌃") }
-    if s.mods == cmdKey && namedKeys[s.key] == nil { return L("Needs ⌥, ⌃ or ⇧ too") }
+    if s.mods == cmdKey && s.key != kVK_Escape { return L("Needs ⌥, ⌃ or ⇧ too") }
     return nil
 }
 

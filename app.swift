@@ -55,6 +55,7 @@ enum Action: CaseIterable {
     let engine = Engine()
     let sampler = NSColorSampler()
     var samplerSession = 0
+    private var textSession = 0   // the last Copy Text asked for
     var interactive = false {      // a crosshair or window picker of screencapture is up
         didSet { if oldValue && !interactive && !isRecordingActive { Updates.shared.recordingStopped() } }
     }
@@ -140,9 +141,11 @@ enum Action: CaseIterable {
             toggleRecording()
         case "start":
             switch recordingState {
-            case .idle: toggleRecording()
+            case .idle: if !terminating, screenAllowed() { beginRecording() }
             case .stopping: startWhenIdle = true
-            case .starting(let generation, _): if stoppedGeneration == generation { stoppedGeneration = 0 }
+            case .starting(let generation, _):
+                if stoppedGeneration == generation { stoppedGeneration = 0 }
+                if cancelledGeneration == generation { startWhenIdle = true }
             case .recording: break
             }
         case "stop":
@@ -245,13 +248,12 @@ enum Action: CaseIterable {
     func screenAllowed() -> Bool {
         if CGPreflightScreenCaptureAccess() { return true }
         let d = UserDefaults.standard
-        // Asked for every time: macOS shows its question once, but the request also puts Pixlift back into the list the
-        // alert sends to, after the permission was reset or the entry removed.
-        CGRequestScreenCaptureAccess()
         if !d.bool(forKey: "askedScreen") {
             d.set(true, forKey: "askedScreen")
+            CGRequestScreenCaptureAccess()
             return false
         }
+        CGRequestScreenCaptureAccess()   // puts Pixlift back into the list after a reset, or after its entry was removed
         report(String(format: L("%@ needs screen access"), appName), L("Privacy & Security > Screen & System Audio Recording"))
         return false
     }
@@ -305,17 +307,11 @@ enum Action: CaseIterable {
                 if kind == .screen { report("\(appName): \(L("The screenshot was not saved"))", L("macOS made no picture.")) }
                 return
             }
-            let date = Date()
-            // To another disk or a share the picture is copied off the main thread, as a recording is; a refusal is met
-            // again, and told, by place().
-            var near: URL?
-            if let folder = destinations.folder(.shot)?.url { near = (try? await MovieFile.bring(temp, to: folder)) ?? nil }
             do {
-                try place(near ?? temp, .shot, date: date, ext: "png")
-                if near != nil { try? FileManager.default.removeItem(at: temp) }
+                try place(temp, .shot, date: Date(), ext: "png")
                 if !isRecording { AudioServicesPlaySystemSound(shutter) }
             } catch {
-                for f in [near, temp] { if let f { try? FileManager.default.removeItem(at: f) } }
+                try? FileManager.default.removeItem(at: temp)
                 report("\(appName): \(L("The screenshot was not saved"))", "\(error)")
             }
         }
@@ -323,11 +319,11 @@ enum Action: CaseIterable {
 
     /// Saves and copies a finished capture as its kind's settings say (deliverCapture in destinations.swift: a folder
     /// that is gone or refuses the file falls back to the Desktop, then to the clipboard) and says what went wrong.
-    func place(_ temp: URL, _ kind: Kind, date: Date, ext: String, refused: Error? = nil) throws {
-        let d = try deliverCapture(temp, kind, date: date, ext: ext, settings: destinations, clipboard: clipboard, files: clipboardFiles, refused: refused)
+    func place(_ temp: URL, _ kind: Kind, date: Date, ext: String) throws {
+        let d = try deliverCapture(temp, kind, date: date, ext: ext, settings: destinations, clipboard: clipboard, files: clipboardFiles)
         clipboardFiles.sweep()
-        // A quit waits for no click. A screenshot that is only on the clipboard: no Copy button, it would replace it.
-        if let p = d.problem, !terminating { report("\(appName): \(p.title)", p.details, copy: d.file != nil) }
+        // A screenshot that is only on the clipboard: no Copy button, it would replace it.
+        if let p = d.problem { report("\(appName): \(p.title)", p.details, copy: d.file != nil) }
     }
 
     // MARK: recording
@@ -390,6 +386,7 @@ enum Action: CaseIterable {
         }
         if stoppedGeneration == generation || cancelledGeneration == generation {   // before anything was recorded
             if case .starting(generation, _) = recordingState { recordingState = .idle }
+            startKept()
             return
         }
         let temp = MovieFile.temporary()
@@ -442,18 +439,20 @@ enum Action: CaseIterable {
     }
 
     /// A recording cut short (Pixlift crashed or was killed) left its movie in the temporary folder, playable up to its
-    /// last 10-second fragment (MovieFile). At the next launch it is delivered as MP4 under the time it started: to the recordings folder, or the Desktop when that folder is
+    /// last 10-second fragment (MovieFile). At the next launch, it is delivered as MP4 under the time it started: to the recordings folder, or the Desktop when that folder is
     /// gone or recordings are not saved to one; never to the clipboard, which the person may be using by then. A movie
     /// with nothing readable in it (killed before its first fragment) is deleted.
     private func recoverRecordings() {
         let movies = MovieFile.leftovers()
-        let folders = Set(Kind.allCases.compactMap { destinations.folder($0)?.url })
-        Task.detached(priority: .utility) {   // a folder may be on a slow or sleeping disk
-            MovieFile.removeOldPictures()
-            for f in folders { MovieFile.removeHalfCopies(in: f) }
+        if let untold = UserDefaults.standard.stringArray(forKey: "untold"), let title = untold.first {
+            UserDefaults.standard.removeObject(forKey: "untold")
+            report("\(appName): \(title)", untold.dropFirst().joined(separator: "\n"))
         }
+        MovieFile.removeHalfCopy()
+        Task.detached(priority: .utility) { MovieFile.removeOldPictures() }
         guard !movies.isEmpty else { return }
         Task {
+            var kept: [String] = [], lost: [String] = []
             for left in movies {
                 let date = MovieFile.created(left)
                 guard let mov = MovieFile.claim(left) else { continue }   // another copy took it
@@ -468,12 +467,10 @@ enum Action: CaseIterable {
                 do { near = try await MovieFile.bring(file, to: folder) } catch { folder = desktop }
                 let saved = (try? deliver(near ?? file, to: folder, date: date, ext: ext)) ?? (try? deliver(file, to: desktop, date: date, ext: ext))
                 if let near { try? FileManager.default.removeItem(at: saved == nil ? near : file) }
-                if let saved {
-                    report("\(appName): \(L("A recording cut short was saved"))", saved.path)
-                } else {
-                    report("\(appName): \(L("A recording cut short could not be saved"))", file.path)
-                }
+                if let saved { kept.append(saved.path) } else { lost.append(file.path) }
             }
+            if !kept.isEmpty { report("\(appName): \(L("A recording cut short was saved"))", kept.joined(separator: "\n")) }
+            if !lost.isEmpty { report("\(appName): \(L("A recording cut short could not be saved"))", lost.joined(separator: "\n")) }
         }
     }
 
@@ -486,16 +483,23 @@ enum Action: CaseIterable {
     }
 
     /// The state is idle again before the person is told anything: an alert may wait for hours, and until then the Mac was
-    /// kept awake and every key to record was dead.
+    /// kept awake and nothing could record. A quit waits for no click: what there is to tell is told at the next launch.
     private func finishRecording(_ recorder: Recorder, started: Date, keep: Bool, ended: String?) async {
         let notes = await deliverRecording(recorder, started: started, keep: keep, ended: ended)
         recordingState = .idle
-        if startWhenIdle {
-            startWhenIdle = false
-            toggleRecording()
+        if terminating {
+            if let first = notes.first { UserDefaults.standard.set([first.title] + notes.map(\.details), forKey: "untold") }
+            return
         }
-        guard !terminating else { return }
         for n in notes { report("\(appName): \(n.title)", n.details) }
+        startKept()
+    }
+
+    /// The `start` that came while a recording was being saved, or was cancelled before it began.
+    private func startKept() {
+        guard startWhenIdle, !terminating, case .idle = recordingState else { return }
+        startWhenIdle = false
+        if screenAllowed() { beginRecording() }
     }
 
     private func deliverRecording(_ recorder: Recorder, started: Date, keep: Bool, ended: String?) async -> [(title: String, details: String)] {
@@ -545,6 +549,7 @@ enum Action: CaseIterable {
         } catch {
             try? FileManager.default.removeItem(at: recorder.file)
             try? FileManager.default.removeItem(at: recorder.file.deletingPathExtension().appendingPathExtension("mp4"))
+            if stoppedGeneration == recordingGeneration, (error as NSError).domain == "Pixlift", (error as NSError).code == 3 { return [] }   // `start` and `stop` at once: nothing was recorded, as asked
             return [(L("The recording was not saved"), "\(error)")]
         }
     }
@@ -562,7 +567,14 @@ enum Action: CaseIterable {
             interactive = false
             selecting = nil
             guard let image else { return }   // Esc
-            switch await engine.text(of: image) {
+            // A slow reading must not land over what was copied after its picture was taken: a newer Copy Text takes its
+            // place, and any other copy stays (with the beep, since the text asked for is nowhere).
+            textSession += 1
+            let mine = textSession, before = clipboard.pasteboard.changeCount
+            let read = await engine.text(of: image)
+            guard mine == textSession else { return }
+            guard clipboard.pasteboard.changeCount == before else { if !isRecording { NSSound.beep() }; return }
+            switch read {
             case .success(let text) where text.isEmpty:
                 // Nothing there to read: said, or the next paste puts in what was copied before.
                 if !isRecording { NSSound.beep() }

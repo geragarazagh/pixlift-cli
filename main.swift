@@ -47,7 +47,10 @@ let pasteboard = commandLine && args.count > 2 && args[1] == "--pasteboard" ? NS
 // One copy: with two every key acts twice, and the second takes the control socket from the first. (The login job has
 // just ended any other: joinLoginJob.)
 if !isJob, pasteboard == .general, let id = Bundle.main.bundleIdentifier,
-   NSRunningApplication.runningApplications(withBundleIdentifier: id).contains(where: { $0.processIdentifier != getpid() && !$0.isTerminated }) {
+   NSRunningApplication.runningApplications(withBundleIdentifier: id).contains(where: { a in
+       !a.isTerminated && a.processIdentifier != getpid()
+           && (a.launchDate ?? .distantPast, a.processIdentifier) < (NSRunningApplication.current.launchDate ?? .distantFuture, getpid())
+   }) {
     FileHandle.standardError.write(Data("Pixlift is already running.\n".utf8))
     exit(1)
 }

@@ -195,7 +195,7 @@ func deliverCapture(_ temp: URL, _ kind: Kind, date: Date, ext: String, settings
 // clipboard it stays on disk, quits and relaunches included (the count survives them; a restart empties the clipboard,
 // and the count with it).
 // A recording that was to be saved and that neither the folder nor the Desktop took is not one of these: it is the only
-// copy of something the person wanted kept, so it lies among the recordings (MovieFile.folder) under its own name, is
+// copy of something the person wanted kept, so it goes to Movies, where macOS keeps movies and asks nobody for access, is
 // never swept, and the alert says where.
 
 final class ClipboardFiles {
@@ -208,7 +208,7 @@ final class ClipboardFiles {
 
     /// A test copy (`--pasteboard NAME`) has a folder and settings keys of its own: with the app's it compared the real
     /// recording against its own pasteboard's change count and deleted it from under the clipboard.
-    init(folder: URL? = nil, unsaved: URL = MovieFile.folder, defaults: UserDefaults = .standard, pasteboard: NSPasteboard) {
+    init(folder: URL? = nil, unsaved: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Movies", isDirectory: true), defaults: UserDefaults = .standard, pasteboard: NSPasteboard) {
         let test = pasteboard.name != .general
         self.folder = folder ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
             .appendingPathComponent(Bundle.main.bundleIdentifier ?? "com.geragaraza.pixlift").appendingPathComponent(test ? "Clipboard test" : "Clipboard")
