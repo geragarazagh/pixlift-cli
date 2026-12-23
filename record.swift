@@ -9,6 +9,8 @@
 //   (mixesAudioWithMicrophone). Players and Telegram play only the first audio track, so the mix is done
 //   here: SCStream frames and sound (macOS 13+) and the microphone through AVCaptureSession (every
 //   version) go into one AVAssetWriter. One path from macOS 13 to 27, and the bit rate is ours to set.
+// - On a screen larger than 4096 x 2304 macOS's own recording stays H.264 and is scaled down to that size (a 5K screen,
+//   27.2, measured 2026-12-23), and so is this one: past it the H.264 encoder gave about 37 frames a second of 60.
 // - H.264, not HEVC: what macOS itself writes, and every phone, browser and messenger plays it. High
 //   profile at about twice macOS's bit rate: same frames, fewer blocks in fast scrolling of small text.
 // - Frames come only when the screen changes (ScreenCaptureKit's idle frames are skipped), so a still
@@ -24,6 +26,14 @@ import AVFoundation
 /// The recording's file: written as a fragmented QuickTime movie (Recorder.Core), delivered as MP4.
 enum MovieFile {
     static let prefix = "pixlift-"
+
+    /// The picture's size: the screen's own pixels, or as many as the encoder takes at the display's full rate, 4096 x 2304
+    /// (a tall screen: 2304 x 4096). Even numbers then, as H.264 wants.
+    static func size(_ width: Int, _ height: Int) -> (Int, Int) {
+        let w = Double(width), h = Double(height)
+        let scale = min(1, 4096 / max(w, h), (4096 * 2304 / (w * h)).squareRoot())
+        return scale == 1 ? (width, height) : (Int(w * scale / 2) * 2, Int(h * scale / 2) * 2)
+    }
 
     /// Where a recording is written until it is delivered, and kept when no place takes it: beside control.sock. Not the
     /// temporary folder (until 2026-12-22): macOS empties that when it starts, so a power cut or a restart took the whole
@@ -378,8 +388,7 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
         let crop = portion.map { p in
             Crop(p, on: CGDisplayBounds(display.displayID), scale: mode.map { CGFloat($0.pixelWidth) / CGFloat(max($0.width, 1)) } ?? 2)
         }
-        let width = crop?.width ?? mode?.pixelWidth ?? display.width * 2
-        let height = crop?.height ?? mode?.pixelHeight ?? display.height * 2
+        let (width, height) = MovieFile.size(crop?.width ?? mode?.pixelWidth ?? display.width * 2, crop?.height ?? mode?.pixelHeight ?? display.height * 2)
         let hz = max(maxFPS, 30)
 
         var startError: Error?

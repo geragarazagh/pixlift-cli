@@ -43,6 +43,9 @@ enum Action: CaseIterable {
         }
     }
 
+    /// The same key with ⇧ records without the microphone. No setting for it (the author's decision, 2026-12-23).
+    var hasQuiet: Bool { self == .record || self == .recordPortion }
+
     /// Keys that exist only while a recording runs: a held ⌘Esc would otherwise be taken from every other app.
     var onlyWhileRecording: Bool { self == .cancelRecording }
 }
@@ -172,7 +175,7 @@ enum Action: CaseIterable {
         sweeper = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.clipboardFiles.sweep() }
         }
-        keys = HotKeys { [weak self] a in self?.run(a) }
+        keys = HotKeys { [weak self] a, quiet in self?.run(a, quiet: quiet) }
         if enableControlServer {
             let server = ControlServer { [weak self] cmd in
                 Task { @MainActor in self?.handleControlCommand(cmd) }
@@ -227,13 +230,13 @@ enum Action: CaseIterable {
         controlServer = nil
     }
 
-    func run(_ a: Action) {
+    func run(_ a: Action, quiet: Bool = false) {
         switch a {
         case .area: still(.area)
         case .window: still(.window)
         case .screen: still(.screen)
-        case .record: toggleRecording()
-        case .recordPortion: recordPortion()
+        case .record: toggleRecording(quiet: quiet)
+        case .recordPortion: recordPortion(quiet: quiet)
         case .cancelRecording: cancelRecording()
         case .text: text()
         case .colour: colour()
@@ -328,12 +331,13 @@ enum Action: CaseIterable {
 
     // MARK: recording
 
-    func toggleRecording() {
+    /// `quiet`: without the microphone, and without macOS's question about it.
+    func toggleRecording(quiet: Bool = false) {
         guard !terminating else { return }
         switch recordingState {
         case .idle:
             guard screenAllowed() else { return }
-            beginRecording()
+            beginRecording(quiet: quiet)
         case .recording(let r, let started, _):
             beginStopping(r, started: started)
         case .starting, .stopping:
@@ -345,7 +349,7 @@ enum Action: CaseIterable {
     /// there picks a window: the place where it stands is recorded). The picture is only asked where it was taken
     /// (portion.swift) and deleted. While a recording runs, this key ends it as the other one does: either key stops
     /// whichever of them started.
-    func recordPortion() {
+    func recordPortion(quiet: Bool = false) {
         guard case .idle = recordingState else { toggleRecording(); return }
         guard !terminating, !interactive, screenAllowed() else { return }
         interactive = true
@@ -361,22 +365,22 @@ enum Action: CaseIterable {
                 report("\(appName): \(L("The recording did not start"))", L("macOS did not say which portion was selected."))
                 return
             }
-            beginRecording(portion)
+            beginRecording(portion, quiet: quiet)
         }
     }
 
-    private func beginRecording(_ portion: CGRect? = nil) {
+    private func beginRecording(_ portion: CGRect? = nil, quiet: Bool = false) {
         recordingGeneration += 1
         let gen = recordingGeneration
         // The display of the key's press: macOS's question about the microphone may open, and be answered, on another.
         let under = displayUnderPointer()
         let display = portion.flatMap(displayHolding) ?? (under.id, under.maxFPS)
-        let task = Task { await self.startRecording(generation: gen, display: display, portion: portion) }
+        let task = Task { await self.startRecording(generation: gen, display: display, portion: portion, quiet: quiet) }
         recordingState = .starting(generation: gen, task: task)
     }
 
-    private func startRecording(generation: UInt64, display: (id: CGDirectDisplayID, maxFPS: Int), portion: CGRect?) async {
-        guard let micID = await microphone() else {
+    private func startRecording(generation: UInt64, display: (id: CGDirectDisplayID, maxFPS: Int), portion: CGRect?, quiet: Bool) async {
+        guard let micID = quiet ? .some(nil) : await microphone() else {
             if case .starting(generation, _) = recordingState { recordingState = .idle }
             return
         }
@@ -412,8 +416,8 @@ enum Action: CaseIterable {
         }
     }
 
-    /// Stops the running recording, whoever started it (the key, VatagaRec over the socket), and keeps nothing: no
-    /// file, no clipboard, the temporary file deleted. While it is still starting, the start is let finish and then
+    /// Stops the running recording, whoever started it (the key, a program over the socket): no file in its place, nothing
+    /// on the clipboard; what was recorded goes to the Trash. While it is still starting, the start is let finish and then
     /// dropped the same way.
     func cancelRecording() {
         switch recordingState {
@@ -506,8 +510,8 @@ enum Action: CaseIterable {
         var notes: [(title: String, details: String)] = []
         do {
             guard keep else {
-                try? await recorder.stop()   // finished before the delete, so no writer still holds the file
-                try? FileManager.default.removeItem(at: recorder.file)
+                try? await recorder.stop()   // finished first, so no writer still holds the file
+                await trash(recorder.file, started: started)
                 return []
             }
             // A recording that failed (a full disk, an encoder fault) is delivered up to its last fragment, and the fault
@@ -552,6 +556,22 @@ enum Action: CaseIterable {
             if stoppedGeneration == recordingGeneration, (error as NSError).domain == "Pixlift", (error as NSError).code == 3 { return [] }   // `start` and `stop` at once: nothing was recorded, as asked
             return [(L("The recording was not saved"), "\(error)")]
         }
+    }
+
+    /// A cancelled recording goes to the Trash under the name it would have had, from the folder it would have been in, so
+    /// that Put Back puts it there. What cannot go there (nothing recorded, a disk without a Trash) is deleted.
+    private func trash(_ movie: URL, started: Date) async {
+        defer { try? FileManager.default.removeItem(at: movie) }
+        guard await MovieFile.readable(movie) else { return }
+        let mp4 = try? await MovieFile.mp4(from: movie)
+        let file = mp4 ?? movie, folder = destinations.folder(.video)?.url ?? desktop
+        var near: URL?   // a copy on the folder's own disk, when it has another
+        defer { for f in [mp4, near] { if let f { try? FileManager.default.removeItem(at: f) } } }
+        do {
+            near = try await MovieFile.bring(file, to: folder)
+            let named = try deliver(near ?? file, to: folder, date: started, ext: file.pathExtension)
+            do { try FileManager.default.trashItem(at: named, resultingItemURL: nil) } catch { try? FileManager.default.removeItem(at: named) }
+        } catch { return }   // the folder refused it: it was not wanted anyway
     }
 
     // MARK: text and colour

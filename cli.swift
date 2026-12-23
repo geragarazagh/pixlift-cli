@@ -496,7 +496,7 @@ private func pixAction(_ word: String) -> Action? {
            \(pixliftCliName) screenshot [-o FILE] [--display N]   saves a full-screen PNG and prints its path
            \(pixliftCliName) color X Y                            prints sRGB #RRGGBB at screen point (X, Y): points, not pixels
            \(pixliftCliName) status [--json]                      prints version, running state and destinations
-           \(pixliftCliName) keys [--json]                        prints each action's hot key
+           \(pixliftCliName) keys [--json]                        prints each action's hot key; a recording key with ⇧: no microphone
            \(pixliftCliName) key ACTION SHORTCUT                  sets one: area, window, screen, record, record-portion, text, colour,
                                                                   cancel-recording (on only while recording); ⌥⌘7 or opt+cmd+7
            \(pixliftCliName) save screenshots|recordings desktop|none|FOLDER   where captures are saved

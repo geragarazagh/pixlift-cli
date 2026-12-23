@@ -514,7 +514,7 @@ case "keys":
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         let d = freshDefaults()   // the defaults, not the app's stored keys
-        let w = HotKeys(defaults: d) { a in print("ran", a) }
+        let w = HotKeys(defaults: d) { a, quiet in print("ran", a, quiet ? "quiet" : "") }
         for i in w.actions.indices { print(Action.allCases[i], w.describe(i)) }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
             for a in Action.allCases where a != .text {
@@ -736,6 +736,10 @@ case "portion":
     check(true, "a second press with no crosshair does nothing")
 
 case "crop":
+    // The recording's size: the screen's own, or macOS's 4096 x 2304 on a larger one.
+    check(MovieFile.size(3456, 2234) == (3456, 2234) && MovieFile.size(4096, 2304) == (4096, 2304), "a MacBook's and a 4K screen as they are")
+    check(MovieFile.size(5120, 2880) == (4096, 2304) && MovieFile.size(2880, 5120) == (2304, 4096), "5K as macOS records it, standing up too")
+    check(MovieFile.size(5120, 1440) == (4096, 1152) && MovieFile.size(6016, 3384) == (4096, 2304), "a wide one keeps its shape, 6K")
     // Record Selected Portion: the place a selection was at, from its attribute, and what is recorded of the display.
     func plist(_ v: Any) -> Data { try! PropertyListSerialization.data(fromPropertyList: v, format: .binary, options: 0) }
     check(Portion.decode(plist([-1200, 40.5, 640, 360])) == CGRect(x: -1200, y: 40.5, width: 640, height: 360), "four numbers are a portion")

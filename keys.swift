@@ -170,10 +170,12 @@ func report(_ title: String, _ details: String, copy: Bool = true) {   // `copy`
 
 @MainActor final class HotKeys {
     let actions: [Action]
-    let run: (Action) -> Void
+    let run: (Action, Bool) -> Void   // the action, and whether its key came with ⇧ (Action.hasQuiet)
     let d: UserDefaults
     var shortcuts: [Shortcut] = []
     var hotKeys: [EventHotKeyRef?]
+    private var quietKeys: [EventHotKeyRef] = []   // the keys with ⇧ added, their ids from quietID
+    private static let quietID = 100
     var holder: [String?]          // a sibling app holding the action's key
     var failed: [Bool]             // the action's key was refused
     /// A recording runs: the keys that exist only then (Action.onlyWhileRecording) are registered, and let go after.
@@ -181,7 +183,7 @@ func report(_ title: String, _ details: String, copy: Bool = true) {   // `copy`
         didSet { if recording != oldValue { for i in actions.indices where actions[i].onlyWhileRecording { register(i) } } }
     }
 
-    init(_ actions: [Action] = Action.allCases, defaults: UserDefaults = .standard, run: @escaping (Action) -> Void) {
+    init(_ actions: [Action] = Action.allCases, defaults: UserDefaults = .standard, run: @escaping (Action, Bool) -> Void) {
         self.actions = actions
         self.run = run
         d = defaults
@@ -190,11 +192,13 @@ func report(_ title: String, _ details: String, copy: Bool = true) {   // `copy`
         failed = Array(repeating: false, count: actions.count)
 
         onHotKey = { [weak self] n in
-            guard let self, n >= 1, Int(n) <= self.actions.count else { return }
+            guard let self, n >= 1 else { return }
+            if Int(n) > Self.quietID { self.run(self.actions[Int(n) - Self.quietID - 1], true); return }
+            guard Int(n) <= self.actions.count else { return }
             let i = Int(n) - 1
             // Cancel Recording: the press is another app's when that app's recording started later (order.swift).
             if self.actions[i].onlyWhileRecording && !RecordingOrder.shared.isLatest(key: self.shortcuts[i].key, mods: self.shortcuts[i].mods) { return }
-            self.run(self.actions[i])
+            self.run(self.actions[i], false)
         }
         var specs = [EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))]
         InstallEventHandler(GetApplicationEventTarget(), { _, event, _ in
@@ -227,7 +231,21 @@ func report(_ title: String, _ details: String, copy: Bool = true) {   // `copy`
         return hotKeys[i] == nil ? L("None") : title(shortcuts[i])
     }
 
+    /// The keys with ⇧: only beside a key that works, and never one that another action has.
+    private func registerQuiet() {
+        for k in quietKeys { UnregisterEventHotKey(k) }
+        quietKeys = []
+        for i in actions.indices where actions[i].hasQuiet && hotKeys[i] != nil && shortcuts[i].mods & shiftKey == 0 {
+            let s = Shortcut(key: shortcuts[i].key, mods: shortcuts[i].mods | shiftKey)
+            guard !shortcuts.contains(s), heldBySibling(s) == nil else { continue }
+            var ref: EventHotKeyRef?
+            RegisterEventHotKey(UInt32(s.key), UInt32(s.mods), EventHotKeyID(signature: OSType(0x4B45_5931), id: UInt32(Self.quietID + i + 1)), GetApplicationEventTarget(), 0, &ref)
+            if let ref { quietKeys.append(ref) }
+        }
+    }
+
     func register(_ i: Int) {
+        defer { registerQuiet() }
         if let k = hotKeys[i] { UnregisterEventHotKey(k) }
         hotKeys[i] = nil
         guard recording || !actions[i].onlyWhileRecording else { failed[i] = false; holder[i] = nil; announceCancel(i); return }
