@@ -558,20 +558,14 @@ enum Action: CaseIterable {
         }
     }
 
-    /// A cancelled recording goes to the Trash under the name it would have had, from the folder it would have been in, so
-    /// that Put Back puts it there. What cannot go there (nothing recorded, a disk without a Trash) is deleted.
+    /// A cancelled recording goes to the Trash under the name it would have had, as the movie it was written as and straight
+    /// from where it was written: no conversion, no copy to another disk, no moment in the person's folder, so there is
+    /// nothing to wait for and nothing to fail. Without a Trash, or with nothing recorded, it is deleted.
     private func trash(_ movie: URL, started: Date) async {
         defer { try? FileManager.default.removeItem(at: movie) }
-        guard await MovieFile.readable(movie) else { return }
-        let mp4 = try? await MovieFile.mp4(from: movie)
-        let file = mp4 ?? movie, folder = destinations.folder(.video)?.url ?? desktop
-        var near: URL?   // a copy on the folder's own disk, when it has another
-        defer { for f in [mp4, near] { if let f { try? FileManager.default.removeItem(at: f) } } }
-        do {
-            near = try await MovieFile.bring(file, to: folder)
-            let named = try deliver(near ?? file, to: folder, date: started, ext: file.pathExtension)
-            do { try FileManager.default.trashItem(at: named, resultingItemURL: nil) } catch { try? FileManager.default.removeItem(at: named) }
-        } catch { return }   // the folder refused it: it was not wanted anyway
+        guard await MovieFile.readable(movie),
+              let named = try? deliver(movie, to: movie.deletingLastPathComponent(), date: started, ext: movie.pathExtension) else { return }
+        do { try FileManager.default.trashItem(at: named, resultingItemURL: nil) } catch { try? FileManager.default.removeItem(at: named) }
     }
 
     // MARK: text and colour

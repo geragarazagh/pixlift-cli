@@ -237,7 +237,7 @@ func report(_ title: String, _ details: String, copy: Bool = true) {   // `copy`
         quietKeys = []
         for i in actions.indices where actions[i].hasQuiet && hotKeys[i] != nil && shortcuts[i].mods & shiftKey == 0 {
             let s = Shortcut(key: shortcuts[i].key, mods: shortcuts[i].mods | shiftKey)
-            guard !shortcuts.contains(s), heldBySibling(s) == nil else { continue }
+            guard !shortcuts.contains(s), heldBySibling(s) == nil, !takenByMacOS(s) else { continue }
             var ref: EventHotKeyRef?
             RegisterEventHotKey(UInt32(s.key), UInt32(s.mods), EventHotKeyID(signature: OSType(0x4B45_5931), id: UInt32(Self.quietID + i + 1)), GetApplicationEventTarget(), 0, &ref)
             if let ref { quietKeys.append(ref) }

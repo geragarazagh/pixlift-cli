@@ -183,7 +183,7 @@ enum MovieFile {
     }
 }
 
-/// What Record Selected Portion records of a display: whole pixels, so that the picture is copied and never resampled,
+/// What Record Selected Portion records of a display: whole pixels, so that the picture is copied and never resampled (but for one larger than the recording can be: MovieFile.size),
 /// an even number each way, as H.264 needs, and not fewer than 128, since an encoder may refuse a picture of a few
 /// pixels. A smaller portion, or an odd one, is widened by what is beside it.
 struct Crop: Equatable {
