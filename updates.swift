@@ -11,8 +11,9 @@
 //   is told so and returns at once rather than waiting out a recording of an hour.
 // - The user driver is Sparkle's interface, implemented here as no interface: every question is answered «install»,
 //   every notice is dropped, except that a check asked by `pixlift-cli update` sends its steps back to the command.
-// - The feed and the disk image are signed with an EdDSA key (SUPublicEDKey), and Sparkle checks that the new app
-//   carries the same Developer ID signature, so a changed file on the way is refused.
+// - The feed and the disk image are signed with an EdDSA key (SUPublicEDKey) and refused when a signature does not
+//   fit. The Developer ID is compared only when a new version carries another key (SUUpdateValidator, 2.10.1), so a stolen
+//   key is enough for a false update: it is guarded as such.
 // - Nothing is left behind: URLSessionConfiguration.default is swapped for the ephemeral one before Sparkle starts
 //   (Sparkle's default keeps ~/Library/Caches/<id> and HTTPStorages/<id>), and its emptied working folders go at the
 //   next launch (the windowed Pixlift's updates.swift, where this was measured).
@@ -31,6 +32,7 @@ extension URLSessionConfiguration {
 @MainActor final class Updates: NSObject, SPUUpdaterDelegate, SPUUserDriver {
     static let shared = Updates()
     private var updater: SPUUpdater!
+    private var off: String?   // why Sparkle did not start
     private var asked = false   // the running check was asked by pixlift-cli update, which waits for its replies
     private var found: String?  // the version that check found
 
@@ -43,7 +45,7 @@ extension URLSessionConfiguration {
         // others, and a skipped 0.7 there kept every update here silent up to 0.7.
         for k in ["SUSkippedVersion", "SUSkippedMajorVersion", "SUSkippedMajorSubreleaseVersion"] { UserDefaults.standard.removeObject(forKey: k) }
         updater = SPUUpdater(hostBundle: .main, applicationBundle: .main, userDriver: self, delegate: self)
-        do { try updater.start() } catch { FileHandle.standardError.write(Data("Pixlift: updates off: \(error)\n".utf8)) }
+        do { try updater.start() } catch { off = error.localizedDescription; FileHandle.standardError.write(Data("Pixlift: updates off: \(error)\n".utf8)) }
         DistributedNotificationCenter.default().addObserver(forName: pixUpdateRequest, object: nil, queue: .main) { [weak self] n in
             guard let id = n.userInfo?["id"] as? String, !id.isEmpty else { return }   // an anonymous request is not answered
             MainActor.assumeIsolated { self?.checkAsked(id) }
@@ -71,7 +73,7 @@ extension URLSessionConfiguration {
         asked = true
         askedIDs.insert(id)
         if running && waitingInstall == nil && waitingReady == nil { return reply("Checking for updates…", "progress") }
-        guard updater != nil else { return reply("Updates are off (Sparkle did not start).", "error") }
+        if let off { return reply("Updates are off (Sparkle did not start: \(off))", "error") }
         if waitingInstall != nil || waitingReady != nil {
             return reply("Pixlift \(found ?? "update") is downloaded; it installs once Pixlift has finished what it is doing.", "waiting", version: found)
         }
