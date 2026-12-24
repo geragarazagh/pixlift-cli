@@ -525,7 +525,7 @@ private func pixAction(_ word: String) -> Action? {
 
     let guiFlags: Set<String> = ["--login", "--background", "--pasteboard"]
     guard let cmd = rest.first else {
-        if named { print(usage); exit(0) }
+        if named || isatty(STDIN_FILENO) != 0 { print(usage); exit(0) }   // the binary of a downloaded image, run in a terminal: no app starts there
         return false
     }
 
