@@ -19,7 +19,8 @@
 // - .fast recognition has no Cyrillic ("CKa4aki yepe3"), so there is no .fast fallback.
 // - usesLanguageCorrection must stay on: off, Russian turns into noise.
 // - 1.5x upscaling gave the fewest errors (code braces, small text); a 1x pass runs too
-//   and wins only if it found clearly more, as insurance against dropped lines.
+//   and wins only if it found clearly more, as insurance against dropped lines; lines that only the
+//   other pass saw are added to the winner's.
 
 import AppKit
 import Carbon.HIToolbox
