@@ -722,10 +722,10 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
             micQueue.async { [weak self] in
                 guard let self, !self.micOff,
                       let old = session.inputs.compactMap({ $0 as? AVCaptureDeviceInput }).first(where: { $0.device.uniqueID == id }) else { return }
+                self.queue.async { self.microphoneLost = true }   // before the calls: a device that hangs in them is lost too
                 session.beginConfiguration()
                 session.removeInput(old)
                 session.commitConfiguration()
-                self.queue.async { self.microphoneLost = true }
                 self.takeDefaultMicrophone(session, tries: 10)
             }
         }
