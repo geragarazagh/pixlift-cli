@@ -22,9 +22,9 @@ Or download [`Pixlift.dmg`](https://github.com/geragarazagh/pixlift-cli/releases
 Usage: pixlift-cli ocr FILE...                          extracts text (or QR code) from image files
        pixlift-cli screenshot [-o FILE] [--display N]   saves a full-screen PNG and prints its path
        pixlift-cli color X Y                            prints sRGB #RRGGBB at screen point (X, Y): points, not pixels
-       pixlift-cli status [--json]                      prints version, running state and destinations
-       pixlift-cli keys [--json]                        prints each action's hot key
-       pixlift-cli key ACTION SHORTCUT                  sets one: area, window, screen, record, text, colour,
+       pixlift-cli status [--json]                      prints version, running state, destinations and a week's faults
+       pixlift-cli keys [--json]                        prints each action's hot key; a recording key with ⇧: no microphone
+       pixlift-cli key ACTION SHORTCUT                  sets one: area, window, screen, record, record-portion, text, colour,
                                                               cancel-recording (on only while recording); ⌥⌘7 or opt+cmd+7
        pixlift-cli save screenshots|recordings desktop|none|FOLDER   where captures are saved
        pixlift-cli clipboard screenshots|recordings on|off           whether captures are copied

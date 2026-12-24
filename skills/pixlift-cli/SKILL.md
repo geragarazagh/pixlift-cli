@@ -27,20 +27,20 @@ pixlift-cli clipboard screenshots on                # copy each capture too
 pixlift-cli keys                                    # the hot keys
 ```
 
-The first capture asks for Screen Recording (macOS's own question), the first recording for the microphone. Pixlift shows no alerts: a refused permission or a failed save goes only to the app's stderr, seen when `Pixlift.app/Contents/MacOS/Pixlift` is run from a terminal. With the microphone refused a recording carries the Mac's sound only. `pixlift-cli status --json` shows `terminalScreenAccess` and `microphoneAccess`, both the terminal's own, not Pixlift's.
+The first capture asks for Screen Recording (macOS's own question), the first recording for the microphone. Pixlift shows no alerts: a fault (a refused permission, a failed save, a recording cut short, a microphone that gives no sound) is macOS's alert sound, and stands a week in `pixlift-cli status` (`faults` in JSON). With the microphone refused a recording carries the Mac's sound only. `pixlift-cli status --json` shows `pixliftScreenAccess` and `pixliftMicrophoneAccess`, what macOS allows Pixlift itself (null when it does not run); `terminalScreenAccess` and `microphoneAccess` are the terminal's own.
 
 ## Commands
 
-- `pixlift-cli status [--json]`: version, whether it runs, whether a recording runs, where screenshots and recordings go.
-- `pixlift-cli keys [--json]`: each action's hot key: `area`, `window`, `screen`, `record`, `text`, `colour`, `cancel-recording` (defaults ⌥⌘7, ⌥⌘8, ⌥⌘9, ⌥⌘0, ⌥⌘6, ⌥⌘5, ⌘Esc; the last works only while recording); a key held by Pixlift's sibling apps OCR or #HEX is marked «Used by …». The two recording keys with ⇧ added record without the microphone. A cancelled recording is in the Trash.
+- `pixlift-cli status [--json]`: version, whether it runs, whether a recording runs or is being saved, where screenshots and recordings go, the faults of the last week.
+- `pixlift-cli keys [--json]`: each action's hot key: `area`, `window`, `screen`, `record`, `record-portion`, `text`, `colour`, `cancel-recording` (defaults ⌥⌘7, ⌥⌘8, ⌥⌘9, ⌥⌘0, ⌥⌘4, ⌥⌘6, ⌥⌘5, ⌘Esc; the last works only while recording); a key held by Pixlift's sibling apps OCR or #HEX is marked «Used by …», one of macOS's own «Conflicts with macOS». The two recording keys with ⇧ added record without the microphone. A cancelled recording is in the Trash.
 - `pixlift-cli key ACTION SHORTCUT`: sets one, as `⌥⌘7` or `opt+cmd+7` (`ctrl`, `opt`/`alt`, `shift`, `cmd`; F1-F20, `space`, arrows by name). Refused: no ⌘/⌥/⌃ (except F-keys), ⌘ alone with a key other than Esc, a key another action has, macOS's own keys. The running app takes it at once.
-- `pixlift-cli save screenshots|recordings desktop|none|FOLDER`: where captures are saved; FOLDER must exist and be writable. `none` needs the clipboard on.
+- `pixlift-cli save screenshots|recordings desktop|none|FOLDER`: where captures are saved; FOLDER must exist and be writable. `none` needs the clipboard on; a recording kept only on the clipboard goes to the Trash an hour after it has left it.
 - `pixlift-cli clipboard screenshots|recordings on|off`: whether captures are copied. `off` is refused while saving is `none`.
-- `pixlift-cli login [on|off]`: Open at Login. Run `login on` again after `brew upgrade --greedy`, which moves the app. If macOS asks for approval, the user turns Pixlift on in System Settings > General > Login Items & Extensions.
+- `pixlift-cli login [on|off]`: Open at Login (refused while a recording runs). Run `login on` again after `brew upgrade --greedy`, which moves the app. If macOS asks for approval, the user turns Pixlift on in System Settings > General > Login Items & Extensions.
 - `pixlift-cli start` / `stop`: start in the background / quit (a running recording is finished and saved first).
 - `pixlift-cli update`: check for an update now (Pixlift must be running, else exit 1); a found one installs and Pixlift restarts by itself. While a recording runs, it says the update is downloaded and returns at once; the install waits for the recording to end. It also checks daily on its own.
 - `pixlift-cli ocr FILE...`: text (or a QR payload) from image files. Needs no permission. Several files: each result starts with `==> FILE <==`; an unreadable file goes to stderr and the exit code is 1. One line per line of text; on macOS 26 and later a table comes out one row per line with its cells separated by tabs (an empty cell inside a row keeps its tab; trailing empty cells and wholly empty columns are dropped), and a label and its value side by side (a receipt's item and price) are one line joined by a tab.
-- `pixlift-cli screenshot [-o FILE] [--display N]`: a full-screen PNG; prints its path. Needs Screen Recording for the terminal.
+- `pixlift-cli screenshot [-o FILE] [--display N]`: a full-screen PNG; prints its path. Without `-o` it is saved where screenshots go, on the Desktop when they are set to `none`. Needs Screen Recording for the terminal.
 - `pixlift-cli color X Y`: the sRGB `#RRGGBB` at a screen point, counted from the top left of the main display; on a Retina screen a coordinate read off a screenshot is in pixels, so halve it. Needs Screen Recording for the terminal.
 - `pixlift-cli --version`, `--help`. Unknown flags exit 1.
 

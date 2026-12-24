@@ -50,6 +50,7 @@ case "sweep":
     let d = freshDefaults()
     let pb = NSPasteboard(name: .init("pixlift-test-sweep-\(getpid())"))
     let files = ClipboardFiles(folder: dir, defaults: d, pasteboard: pb)
+    files.discard = { try FileManager.default.removeItem(at: $0) }   // not into the person's Trash
     let clip = Clipboard(pb)
     func temp() -> URL { let u = URL(fileURLWithPath: args[2]).appendingPathComponent(UUID().uuidString + ".mp4"); FileManager.default.createFile(atPath: u.path, contents: Data([1])); return u }
     let date = Date()
@@ -167,6 +168,7 @@ case "fallback":
         let clip = Clipboard(pb)
         let d = freshDefaults(); let s = Destinations(d)
         let files = ClipboardFiles(folder: root.appendingPathComponent("Clipboard"), unsaved: root.appendingPathComponent("Unsaved"), defaults: d, pasteboard: pb)
+        files.discard = { try fm.removeItem(at: $0) }
         func temp(_ ext: String) -> URL { let u = root.appendingPathComponent(UUID().uuidString + "." + ext); fm.createFile(atPath: u.path, contents: picture); return u }
         func marker() { pb.clearContents(); pb.setString("marker", forType: .string) }
         func contents(_ u: URL) -> [String] { ((try? fm.contentsOfDirectory(atPath: u.path)) ?? []).filter { !$0.hasPrefix(".") }.sorted() }
@@ -375,6 +377,38 @@ case "formats":
     }
     check(out.allSatisfy { abs($0) <= 1 }, "nothing over full scale")
 
+case "rules":
+    // The faults of 2026-12-23 and 24 that need neither a screen nor a microphone.
+    _ = spelling
+    let halves = [("well-", "known fact", "well-known fact"), ("exam-", "ple of it", "example of it"), ("user-", "friendly", "user-friendly"),
+                  ("бизнес-", "план готов", "бизнес-план готов"), ("север-", "ный ветер", "северный ветер"), ("из-", "за него", "из-за него")]
+    for (a, b, want) in halves { let got = joined(a, b); check(got == want, "a hyphen at the break: \(got)") }
+    // A microphone switched off gives buffers of nothing; one behind a noise gate is quiet between sentences.
+    var dead = SilenceWatch(), said = 0
+    for i in 0..<300 where dead.take(0, at: Double(i) / 10) { said += 1 }
+    check(said == 1 && dead.silent, "a silent microphone is told once (\(said))")
+    var gated = SilenceWatch(), wrong = 0
+    for i in 0..<600 where gated.take(i % 200 < 5 ? 0.2 : 0, at: Double(i) / 10) { wrong += 1 }
+    check(wrong == 0 && !gated.silent, "a noise gate is no silence")
+    check(gated.take(nil, at: 75) && !gated.take(nil, at: 76), "buffers that stop coming are told")
+    // A call to macOS that never comes back is given up.
+    let sem = DispatchSemaphore(value: 0), t0 = Date()
+    nonisolated(unsafe) var gaveUp = false, late = 0
+    Task.detached {
+        do { _ = try await limited(0.3, "x", { try await Task.sleep(nanoseconds: 900_000_000); return 7 }, late: { late = $0 }) } catch { gaveUp = true }
+        sem.signal()
+    }
+    sem.wait()
+    check(gaveUp && Date().timeIntervalSince(t0) < 0.8, "a call that does not come back is given up"); usleep(900_000)
+    check(late == 7, "and what comes after all is handed over")
+    // A movie nothing plays in: the small go, a large one is not thrown away for good (here: only told apart).
+    let junk = FileManager.default.temporaryDirectory.appendingPathComponent("rules-\(getpid()).mov")
+    FileManager.default.createFile(atPath: junk.path, contents: Data(count: 1000))
+    check(!MovieFile.dropUnreadable(junk) && !FileManager.default.fileExists(atPath: junk.path), "a movie of nothing goes")
+    let fd = freshDefaults(), now = Date()
+    Faults.add("old", "x", to: fd, now: now.addingTimeInterval(-8 * 86400)); for i in 0..<25 { Faults.add("n\(i)", "x", to: fd, now: now) }
+    check(Faults.list(fd).count == 20 && Faults.list(fd).last?["title"] as? String == "n24", "a week of faults, twenty at most")
+    dropDefaults()
 case "gate":
     // Vision's queues, without Vision. Ten requests behind two that never end: one goes in each time nothing has moved
     // for the gate's patience, never all together. And one that gives its slot back lets the next in at once.

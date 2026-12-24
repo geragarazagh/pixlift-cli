@@ -162,10 +162,24 @@ func L(_ s: String) -> String { NSLocalizedString(s, comment: "") }
 // Carbon's handler is a C function and can capture nothing.
 private var onHotKey: ((UInt32) -> Void)?
 
-/// A fault the windowed edition showed in an alert: with no window it goes to stderr (Console, or the terminal the app
-/// was started from).
-func report(_ title: String, _ details: String, copy: Bool = true) {   // `copy`: the windowed edition's button
+/// A fault the windowed edition showed in an alert. With no window it is macOS's alert sound, unless `sound` is false (nothing
+/// the person did a moment ago), and stands a week in `pixlift-cli status`: until 2026-12-24 it went to stderr alone, which
+/// nobody reads of an app started by launchd, and a recording that had not begun was found out about after the meeting.
+func report(_ title: String, _ details: String, copy: Bool = true, sound: Bool = true) {   // `copy`: the windowed edition's button
     FileHandle.standardError.write(Data("\(title)\n\(details)\n".utf8))
+    Faults.add(title, details)
+    if sound { NSSound.beep() }
+}
+
+/// The faults of the last seven days, twenty at most, newest last.
+enum Faults {
+    static let key = "faults"
+    static func add(_ title: String, _ details: String, to d: UserDefaults = .standard, now: Date = Date()) {
+        d.set(Array((list(d, now: now) + [["date": now, "title": title, "details": details]]).suffix(20)), forKey: key)
+    }
+    static func list(_ d: UserDefaults, now: Date = Date()) -> [[String: Any]] {
+        (d.array(forKey: key) as? [[String: Any]] ?? []).filter { ($0["date"] as? Date).map { now.timeIntervalSince($0) < 7 * 86400 } ?? false }
+    }
 }
 
 @MainActor final class HotKeys {
@@ -256,7 +270,7 @@ func report(_ title: String, _ details: String, copy: Bool = true) {   // `copy`
         failed[i] = RegisterEventHotKey(UInt32(shortcuts[i].key), UInt32(shortcuts[i].mods), id, GetApplicationEventTarget(), 0, &ref) != noErr
         hotKeys[i] = failed[i] ? nil : ref
         // No window to say it in: a refused key goes to stderr; `pixlift-cli keys` shows it too.
-        if failed[i] { report("\(appName): \(actions[i].id)", "\(title(shortcuts[i])): \(L("This shortcut can’t be used"))") }
+        if failed[i] { report("\(appName): \(actions[i].id)", "\(title(shortcuts[i])): \(L("This shortcut can’t be used"))", sound: false) }
         announceCancel(i)
     }
 

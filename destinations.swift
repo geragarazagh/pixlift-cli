@@ -193,7 +193,7 @@ func deliverCapture(_ temp: URL, _ kind: Kind, date: Date, ext: String, settings
 // Pixlift put it there). The hour covers a paste still being read when the clipboard moves on, so it runs from then and
 // not from the recording's own time; the check runs at launch, after every capture and every hour. While it stays on the
 // clipboard it stays on disk, quits and relaunches included (the count survives them; a restart empties the clipboard,
-// and the count with it).
+// and the count with it). It goes to the Trash, not for good: it is the only copy of the recording.
 // A recording that was to be saved and that neither the folder nor the Desktop took is not one of these: it is the only
 // copy of something the person wanted kept, so it goes to Movies, where macOS keeps movies and asks nobody for access, is
 // never swept, and the alert says where.
@@ -205,6 +205,8 @@ final class ClipboardFiles {
     let pasteboard: NSPasteboard
     let unsaved: URL         // where a recording no place took stays for good
     private let key: String
+    /// Tests delete instead: they are not to fill the person's Trash.
+    var discard: (URL) throws -> Void = { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) }
 
     /// A test copy (`--pasteboard NAME`) has a folder and settings keys of its own: with the app's it compared the real
     /// recording against its own pasteboard's change count and deleted it from under the clipboard.
@@ -233,7 +235,7 @@ final class ClipboardFiles {
         d.set(pasteboard.changeCount, forKey: "\(key).count")
     }
 
-    /// Deletes what has been off the clipboard longer than the grace; the folder itself goes when empty.
+    /// Into the Trash with what has been off the clipboard longer than the grace; the folder itself goes when empty.
     func sweep(now: Date = Date()) {
         let fm = FileManager.default
         let known = d.dictionary(forKey: "\(key).off") as? [String: Date] ?? [:]
@@ -245,7 +247,8 @@ final class ClipboardFiles {
         var off: [String: Date] = [:]   // when each file was first seen off the clipboard
         for f in files where f.lastPathComponent != onClipboard {
             let since = min(known[f.lastPathComponent] ?? now, now)
-            if now.timeIntervalSince(since) > Self.grace { try? fm.removeItem(at: f) } else { off[f.lastPathComponent] = since }
+            if now.timeIntervalSince(since) > Self.grace, (try? discard(f)) != nil { continue }
+            off[f.lastPathComponent] = since
         }
         if off != known { d.set(off, forKey: "\(key).off") }
         if (try? fm.contentsOfDirectory(atPath: folder.path))?.isEmpty == true { try? fm.removeItem(at: folder) }

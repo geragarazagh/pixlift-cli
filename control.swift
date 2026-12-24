@@ -7,6 +7,8 @@
 // record the screen and microphone under Pixlift's grants, which macOS asks the person for app by app (security
 // pass 2026-12-14). state and stop stay open to every process of the user.
 
+import AVFoundation
+import CoreGraphics
 import Foundation
 import Darwin
 import Security
@@ -53,6 +55,25 @@ enum RecordingIPC {
 
     /// Whether the running Pixlift records, asked of it; nil when it does not answer.
     static func state() -> Bool? {
+        switch ask("state") {
+        case "recording": return true
+        case "idle": return false
+        default: return nil
+        }
+    }
+
+    /// What macOS lets the running Pixlift do, and whether it is saving a recording: «screen=1 microphone=0 saving=0». A
+    /// terminal's own permissions say nothing of it. Empty when it does not answer (an older one: «error»).
+    static func access() -> [String: Bool] {
+        var out: [String: Bool] = [:]
+        for part in (ask("access") ?? "").split(separator: " ") {
+            let kv = part.split(separator: "=")
+            if kv.count == 2 { out[String(kv[0])] = kv[1] == "1" }
+        }
+        return out
+    }
+
+    private static func ask(_ command: String) -> String? {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
@@ -66,15 +87,11 @@ enum RecordingIPC {
         guard socketURL.path.utf8.count < size else { return nil }
         _ = withUnsafeMutablePointer(to: &addr.sun_path) { $0.withMemoryRebound(to: CChar.self, capacity: size) { strlcpy($0, socketURL.path, size) } }
         let joined = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
-        guard joined == 0, write(fd, "state", 5) == 5 else { return nil }
-        var buf = [UInt8](repeating: 0, count: 32)
+        guard joined == 0, write(fd, command, command.utf8.count) == command.utf8.count else { return nil }
+        var buf = [UInt8](repeating: 0, count: 128)
         let n = read(fd, &buf, buf.count)
         guard n > 0 else { return nil }
-        switch String(decoding: buf.prefix(n), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) {
-        case "recording": return true
-        case "idle": return false
-        default: return nil
-        }
+        return String(decoding: buf.prefix(n), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     static func broadcast(recording: Bool) {
@@ -91,7 +108,7 @@ final class ControlServer: @unchecked Sendable {   // all socket and state field
     private let queue = DispatchQueue(label: "com.geragaraza.pixlift.control")
     private var listenFD: Int32 = -1
     private var source: DispatchSourceRead?
-    private var active = false
+    private var active = false, saving = false
     private let socketPath: String
     private let onCommand: @Sendable (String) -> Void
 
@@ -105,6 +122,9 @@ final class ControlServer: @unchecked Sendable {   // all socket and state field
 
     func setRecording(_ value: Bool) {
         queue.async { [self] in active = value }
+    }
+    func setSaving(_ value: Bool) {
+        queue.async { [self] in saving = value }
     }
 
     func start() {
@@ -201,6 +221,8 @@ final class ControlServer: @unchecked Sendable {   // all socket and state field
         switch cmd {
         case "state":
             reply = active ? "recording\n" : "idle\n"
+        case "access":
+            reply = "screen=\(CGPreflightScreenCaptureAccess() ? 1 : 0) microphone=\(AVCaptureDevice.authorizationStatus(for: .audio) == .authorized ? 1 : 0) saving=\(saving ? 1 : 0)\n"
         case "toggle", "start":
             if peerSignedByOurTeam(fd) { onCommand(cmd); reply = "ok\n" } else { reply = "denied\n" }
         case "stop":

@@ -1,6 +1,5 @@
 #!/bin/zsh
 # Off-screen tests: ./test <picture.png> builds the tests from the app's sources and runs them (tests/main.swift says what each guards).
-# By hand: $TMPDIR/pixlift-tests cut FOLDER, a folder on a small, nearly full disk.
 set -e
 cd "${0:A:h}"
 t=$TMPDIR/pixlift-tests
@@ -16,6 +15,7 @@ $t leftovers $tmp
 $t socket
 $t formats
 $t gate
+$t rules
 $t fallback $tmp $1
 $t mix $tmp/mix.wav
 echo Done

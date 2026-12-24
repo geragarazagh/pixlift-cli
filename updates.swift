@@ -109,7 +109,9 @@ extension URLSessionConfiguration {
         return true
     }
 
+    /// Asked again: a recording ends while a crosshair is up, a crosshair closes while a recording runs.
     func recordingStopped() {
+        guard !recording() else { return }
         if let ready = waitingReady { waitingReady = nil; ready.resume() }
         if let install = waitingInstall { waitingInstall = nil; install() }
     }

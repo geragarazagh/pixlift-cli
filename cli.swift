@@ -268,6 +268,9 @@ private func runScreenshot(_ args: [String], usage: String) -> Never {
     let d = Destinations(pixDefaults)
     let shot = d.get(.shot), video = d.get(.video)
     let recording = running ? RecordingIPC.state() : false
+    // Pixlift's own permissions, asked of it: they decide whether its keys work.
+    let access = running ? RecordingIPC.access() : [:], saving = access["saving"] == true
+    let faults = Faults.list(pixDefaults), stamp = ISO8601DateFormatter()
     // This terminal's own: they decide whether `screenshot` and `color` work here, and say nothing of Pixlift's.
     let screenAccess = CGPreflightScreenCaptureAccess()
     let micStatus = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
@@ -284,15 +287,23 @@ private func runScreenshot(_ args: [String], usage: String) -> Never {
             "terminalScreenAccess": screenAccess,
             "screenAccess": screenAccess,   // its old name, kept for scripts that read it
             "microphoneAccess": micStatus,
+            "pixliftScreenAccess": access["screen"].map { $0 as Any } ?? NSNull(),
+            "pixliftMicrophoneAccess": access["microphone"].map { $0 as Any } ?? NSNull(),
+            "savingRecording": saving,
+            "faults": faults.map { ["date": ($0["date"] as? Date).map(stamp.string) ?? "", "title": $0["title"] ?? "", "details": $0["details"] ?? ""] },
             "screenshots": destDict(shot),
             "recordings": destDict(video),
         ])
     }
     print("version: \(version)")
     print("running: \(running ? "yes" : "no")")
-    print("recording: \(recording.map { $0 ? "yes" : "no" } ?? "unknown")")
+    print("recording: \(saving ? "no, saving it" : recording.map { $0 ? "yes" : "no" } ?? "unknown")")
+    // Not allowed: said; allowed, or an older Pixlift that cannot say: nothing.
+    if access["screen"] == false { print("Pixlift is not allowed to record the screen: System Settings > Privacy & Security > Screen & System Audio Recording") }
+    if access["microphone"] == false { print("Pixlift is not allowed to use the microphone: System Settings > Privacy & Security > Microphone") }
     print("screenshots: saveTo=\(shot.place.rawValue) clipboard=\(shot.clipboard ? "yes" : "no")\(shot.folder.map { " folder=\($0)" } ?? "")")
     print("recordings: saveTo=\(video.place.rawValue) clipboard=\(video.clipboard ? "yes" : "no")\(video.folder.map { " folder=\($0)" } ?? "")")
+    for f in faults { print("\((f["date"] as? Date).map(nameFormat.string) ?? "") \(f["title"] ?? ""): \("\(f["details"] ?? "")".replacingOccurrences(of: "\n", with: "; "))") }
     exit(0)
 }
 
@@ -330,6 +341,7 @@ private func runSave(_ args: [String], usage: String) -> Never {
         if path == desktop.standardizedFileURL.resolvingSymlinksInPath().path { v.place = .desktop } else { v.place = .folder; v.folder = path }
     }
     guard settings.set(k, v) else { pixFail(usage) }
+    pixDefaults.synchronize()   // written before this process is gone
     print(destLine(k, settings.get(k)))
     exit(0)
 }
@@ -342,6 +354,7 @@ private func runClipboard(_ args: [String], usage: String) -> Never {
     var v = settings.get(k)
     v.clipboard = on
     guard settings.set(k, v) else { pixFail("Clipboard can’t go off while Save to is None, or the capture would go nowhere: \(pixliftCliName) save \(args[0]) desktop") }
+    pixDefaults.synchronize()
     print(destLine(k, settings.get(k)))
     exit(0)
 }
@@ -358,7 +371,8 @@ private func pixAction(_ word: String) -> Action? {
     for a in Action.allCases {
         let s = storedShortcut(a, pixDefaults)
         let held = heldBySibling(s)
-        let state = held.map { String(format: L("Used by %@"), $0) } ?? (registrable(s) ? "" : L("This shortcut can’t be used"))
+        let state = held.map { String(format: L("Used by %@"), $0) } ?? (!registrable(s) ? L("This shortcut can’t be used")
+            : !a.onlyWhileRecording && takenByMacOS(s) ? L("Conflicts with macOS") : "")
         if json {
             var r: [String: Any] = ["shortcut": title(s), "keyCode": s.key, "modifiers": s.mods, "label": a.label]
             if !state.isEmpty { r["state"] = state }
@@ -399,6 +413,8 @@ private func pixAction(_ word: String) -> Action? {
     if let word = args.first {
         guard let on = ["on": true, "off": false][word] else { pixFail(usage) }
         let ran = pixRunning()
+        // Either way Pixlift is quit and started again, which would end a recording nobody asked to end.
+        if ran, RecordingIPC.state() == true { pixFail("A recording is running: Open at Login can be changed once it has ended.") }
         do {
             if on {
                 if pixLogin.status == .requiresApproval {
@@ -495,7 +511,7 @@ private func pixAction(_ word: String) -> Action? {
     Usage: \(pixliftCliName) ocr FILE...                          extracts text (or QR code) from image files
            \(pixliftCliName) screenshot [-o FILE] [--display N]   saves a full-screen PNG and prints its path
            \(pixliftCliName) color X Y                            prints sRGB #RRGGBB at screen point (X, Y): points, not pixels
-           \(pixliftCliName) status [--json]                      prints version, running state and destinations
+           \(pixliftCliName) status [--json]                      prints version, running state, destinations and a week's faults
            \(pixliftCliName) keys [--json]                        prints each action's hot key; a recording key with ⇧: no microphone
            \(pixliftCliName) key ACTION SHORTCUT                  sets one: area, window, screen, record, record-portion, text, colour,
                                                                   cancel-recording (on only while recording); ⌥⌘7 or opt+cmd+7
@@ -523,7 +539,9 @@ private func pixAction(_ word: String) -> Action? {
     case "--file", "ocr", "screenshot", "color", "status", "keys", "key", "save", "clipboard", "login", "start", "stop", "update":
         break
     default:
-        if named || (cmd.hasPrefix("--") && !guiFlags.contains(cmd)) { pixFail(usage) }
+        // macOS passes the app only flags: a word is a mistyped command, through the app's full path too, where it started a
+        // second Pixlift in the terminal.
+        if named || !cmd.hasPrefix("-") || (cmd.hasPrefix("--") && !guiFlags.contains(cmd)) { pixFail(usage) }
         return false
     }
 

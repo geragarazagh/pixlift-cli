@@ -1,6 +1,6 @@
 // What each key does, the permissions, and where every capture goes (the settings: destinations.swift).
-// The CLI edition: no window and no alert; a fault the windowed edition showed in an alert goes to stderr (report(),
-// keys.swift), and the person reads the state with pixlift-cli status / keys.
+// The CLI edition: no window and no alert; a fault the windowed edition showed in an alert is a sound, and stays a week in
+// `pixlift-cli status` (report(), keys.swift).
 // The app's name lives in one place: the build script (Info.plist); the code reads it from the bundle.
 
 import AppKit
@@ -60,7 +60,10 @@ enum Action: CaseIterable {
     var samplerSession = 0
     private var textSession = 0   // the last Copy Text asked for
     var interactive = false {      // a crosshair or window picker of screencapture is up
-        didSet { if oldValue && !interactive && !isRecordingActive { Updates.shared.recordingStopped() } }
+        didSet { if oldValue && !interactive { Updates.shared.recordingStopped() } }
+    }
+    private var readingText = 0 {  // Copy Text at work: its text is not on the clipboard yet
+        didSet { if readingText == 0 { Updates.shared.recordingStopped() } }
     }
     let crosshair = Crosshair()
     private var selecting: Action? // whose crosshair it is: only the same key pressed again takes the last portion
@@ -79,7 +82,10 @@ enum Action: CaseIterable {
     }
 
     private var recordingState: RecordingState = .idle {
-        didSet { publishRecordingState(); keepAwake() }
+        didSet {
+            publishRecordingState(); keepAwake()
+            if case .stopping = recordingState { controlServer?.setSaving(true) } else { controlServer?.setSaving(false) }
+        }
     }
     private var awake: NSObjectProtocol?
     private var lastBroadcastRecording = false
@@ -165,7 +171,7 @@ enum Action: CaseIterable {
 
     func applicationDidFinishLaunching(_ n: Notification) {
         // An update quits the app: not under a recording, and not under a crosshair, whose picture would be lost.
-        Updates.shared.recording = { [weak self] in self.map { $0.isRecordingActive || $0.interactive } ?? false }
+        Updates.shared.recording = { [weak self] in self.map { $0.isRecordingActive || $0.interactive || $0.readingText > 0 } ?? false }
         Updates.shared.start()   // the daily check, silent (updates.swift)
         RecordingOrder.shared.listen()   // which recording ⌘Esc cancels when STT records too
         destinations.migrate(macOS: Destinations.macOSPrefs())   // before `launched` is set: it tells 0.1 upgraders apart
@@ -188,7 +194,7 @@ enum Action: CaseIterable {
         // first ⌥⌘6 is quick. It reads only its own test card, no screen.
         Task {
             await engine.warmUp()
-            if let f = await engine.failure { report("\(appName): \(L("OCR self-test"))", f) }
+            if let f = await engine.failure { report("\(appName): \(L("OCR self-test"))", f, sound: false) }
         }
     }
 
@@ -310,11 +316,18 @@ enum Action: CaseIterable {
                 if kind == .screen { report("\(appName): \(L("The screenshot was not saved"))", L("macOS made no picture.")) }
                 return
             }
+            // Bound for another disk it is copied there off the main thread, as a recording is: a slow one held every key.
+            let date = Date()
+            var near: URL?, refused: Error?
+            if let (folder, _) = destinations.folder(.shot) {
+                do { near = try await MovieFile.bring(temp, to: folder) } catch { refused = error }
+            }
+            defer { if near != nil { try? FileManager.default.removeItem(at: temp) } }
             do {
-                try place(temp, .shot, date: Date(), ext: "png")
+                try place(near ?? temp, .shot, date: date, ext: "png", refused: refused)
                 if !isRecording { AudioServicesPlaySystemSound(shutter) }
             } catch {
-                try? FileManager.default.removeItem(at: temp)
+                try? FileManager.default.removeItem(at: near ?? temp)
                 report("\(appName): \(L("The screenshot was not saved"))", "\(error)")
             }
         }
@@ -322,8 +335,8 @@ enum Action: CaseIterable {
 
     /// Saves and copies a finished capture as its kind's settings say (deliverCapture in destinations.swift: a folder
     /// that is gone or refuses the file falls back to the Desktop, then to the clipboard) and says what went wrong.
-    func place(_ temp: URL, _ kind: Kind, date: Date, ext: String) throws {
-        let d = try deliverCapture(temp, kind, date: date, ext: ext, settings: destinations, clipboard: clipboard, files: clipboardFiles)
+    func place(_ temp: URL, _ kind: Kind, date: Date, ext: String, refused: Error? = nil) throws {
+        let d = try deliverCapture(temp, kind, date: date, ext: ext, settings: destinations, clipboard: clipboard, files: clipboardFiles, refused: refused)
         clipboardFiles.sweep()
         // A screenshot that is only on the clipboard: no Copy button, it would replace it.
         if let p = d.problem { report("\(appName): \(p.title)", p.details, copy: d.file != nil) }
@@ -396,9 +409,11 @@ enum Action: CaseIterable {
         let temp = MovieFile.temporary()
         let started = Date()
         systemStopReason = nil
-        let recorder = Recorder(file: temp) { [weak self] reason in
+        let recorder = Recorder(file: temp, stoppedBySystem: { [weak self] reason in
             Task { @MainActor in self?.handleSystemStop(generation: generation, reason: reason) }
-        }
+        }, microphone: { [weak self] gone in
+            Task { @MainActor in self?.microphoneTrouble(gone: gone) }
+        })
         do {
             let endedEarly = try await recorder.start(display: display.id, portion: portion, maxFPS: display.maxFPS, microphoneID: micID)
             if endedEarly || terminating || systemStoppedGeneration == generation || cancelledGeneration == generation || stoppedGeneration == generation {
@@ -430,6 +445,13 @@ enum Action: CaseIterable {
         }
     }
 
+    /// The microphone gives nothing while the recording runs: heard now, when it can still be plugged in or turned on. The alert
+    /// waits for the end (deliverRecording): shown now it would stand in the picture.
+    private func microphoneTrouble(gone: Bool) {
+        guard isRecording else { return }
+        report(gone ? L("The microphone was disconnected") : L("The microphone gives no sound"), L("The recording goes on with the Mac’s sound only."))
+    }
+
     private func handleSystemStop(generation: UInt64, reason: String?) {
         switch recordingState {
         case .starting(let current, _) where current == generation:
@@ -445,7 +467,7 @@ enum Action: CaseIterable {
     /// A recording cut short (Pixlift crashed or was killed) left its movie in the temporary folder, playable up to its
     /// last 10-second fragment (MovieFile). At the next launch, it is delivered as MP4 under the time it started: to the recordings folder, or the Desktop when that folder is
     /// gone or recordings are not saved to one; never to the clipboard, which the person may be using by then. A movie
-    /// with nothing readable in it (killed before its first fragment) is deleted.
+    /// with nothing readable in it is deleted when it is small (killed before its first fragment), else put in the Trash.
     private func recoverRecordings() {
         let movies = MovieFile.leftovers()
         if let untold = UserDefaults.standard.stringArray(forKey: "untold"), let title = untold.first {
@@ -464,7 +486,7 @@ enum Action: CaseIterable {
                 if ext == "mov", let mp4 = try? await MovieFile.mp4(from: mov) {
                     file = mp4; ext = "mp4"
                 } else if !(await MovieFile.readable(mov)) {
-                    try? FileManager.default.removeItem(at: mov)
+                    if MovieFile.dropUnreadable(mov) { lost.append(L("Nothing in it can be played; it is in the Trash:") + " " + mov.lastPathComponent) }
                     continue
                 }
                 var folder = destinations.folder(.video)?.url ?? desktop, near: URL?
@@ -473,7 +495,7 @@ enum Action: CaseIterable {
                 if let near { try? FileManager.default.removeItem(at: saved == nil ? near : file) }
                 if let saved { kept.append(saved.path) } else { lost.append(file.path) }
             }
-            if !kept.isEmpty { report("\(appName): \(L("A recording cut short was saved"))", kept.joined(separator: "\n")) }
+            if !kept.isEmpty { report("\(appName): \(L("A recording cut short was saved"))", kept.joined(separator: "\n"), sound: false) }
             if !lost.isEmpty { report("\(appName): \(L("A recording cut short could not be saved"))", lost.joined(separator: "\n")) }
         }
     }
@@ -551,10 +573,10 @@ enum Action: CaseIterable {
             }
             return notes
         } catch {
-            try? FileManager.default.removeItem(at: recorder.file)
+            let trashed = MovieFile.dropUnreadable(recorder.file)
             try? FileManager.default.removeItem(at: recorder.file.deletingPathExtension().appendingPathExtension("mp4"))
             if stoppedGeneration == recordingGeneration, (error as NSError).domain == "Pixlift", (error as NSError).code == 3 { return [] }   // `start` and `stop` at once: nothing was recorded, as asked
-            return [(L("The recording was not saved"), "\(error)")]
+            return [(L("The recording was not saved"), "\(error)" + (trashed ? "\n" + L("Nothing in it can be played; it is in the Trash:") + " " + recorder.file.lastPathComponent : ""))]
         }
     }
 
@@ -581,6 +603,8 @@ enum Action: CaseIterable {
             interactive = false
             selecting = nil
             guard let image else { return }   // Esc
+            readingText += 1
+            defer { readingText -= 1 }
             // A slow reading must not land over what was copied after its picture was taken: a newer Copy Text takes its
             // place, and any other copy stays (with the beep, since the text asked for is nowhere).
             textSession += 1
