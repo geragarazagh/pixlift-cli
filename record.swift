@@ -827,7 +827,16 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
         /// A quarter of a second back: a new frame carries the time it was drawn, and comes a moment later.
         private func keepFragments(_ now: CMTime) {
             let at = now - CMTime(value: 1, timescale: 4)
-            if let last = lastFrame, (at - lastPTS).seconds >= 4.75 { append(last, at: at) }
+            guard let last = lastFrame, (at - lastPTS).seconds >= 4.75 else { return }
+            append(last, at: at)
+            if #available(macOS 27, *) { return }
+            // The encoder of macOS 13 gives a frame out only when some more have come (8 were enough in a test machine, 4 were
+            // not), so that one frame in five seconds closed no fragment: 32 of them, the same picture, 3 % of the size.
+            var waits = 100   // ms in all
+            for i in 1..<32 {
+                while !video.isReadyForMoreMediaData, waits > 0 { usleep(1000); waits -= 1 }
+                append(last, at: at + CMTime(value: Int64(i), timescale: 600))
+            }
         }
 
         /// A writer that failed writes nothing more: the recording ends then, as when macOS ends it, rather than run on to
