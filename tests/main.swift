@@ -414,6 +414,8 @@ case "rules":
     let fd = freshDefaults(), now = Date()
     Faults.add("old", "x", to: fd, now: now.addingTimeInterval(-8 * 86400)); for i in 0..<25 { Faults.add("n\(i)", "x", to: fd, now: now) }
     check(Faults.list(fd).count == 20 && Faults.list(fd).last?["title"] as? String == "n24", "a week of faults, twenty at most")
+    Faults.add("lost", "where it lies", to: fd, now: now); for _ in 0..<30 { Faults.add("key", "refused", to: fd, now: now) }
+    check(Faults.list(fd).contains { $0["title"] as? String == "lost" } && Faults.list(fd).last?["title"] as? String == "key", "the same fault again pushes no other out")
     dropDefaults()
 case "gate":
     // Vision's queues, without Vision. Ten requests behind two that never end: one goes in each time nothing has moved
@@ -459,6 +461,32 @@ case "gate":
         done.signal()
     }
     done.wait()
+
+case "recorder":
+    // Records the screen for eight seconds: only in a test machine with Screen Recording allowed (not in ./test). A screen that
+    // stands still has as much picture as sound, in the movie and in the MP4 made of it.
+    let mov = MovieFile.temporary(), ended = DispatchSemaphore(value: 0)
+    Task.detached {
+        func lengths(_ u: URL) async -> (Double, Double) {
+            let a = AVURLAsset(url: u)
+            func end(_ t: AVMediaType) async -> Double { ((try? await a.loadTracks(withMediaType: t).first?.load(.timeRange))?.end.seconds) ?? 0 }
+            return (await end(.video), await end(.audio))
+        }
+        do {
+            let r = Recorder(file: mov), t0 = Date()
+            _ = try await r.start(display: CGMainDisplayID())
+            try await Task.sleep(nanoseconds: 8_000_000_000)
+            try await r.stop()
+            let ran = Date().timeIntervalSince(t0), (v, a) = await lengths(mov)
+            check(v > 7 && a > 7 && v <= ran && abs(v - a) < 0.5, String(format: "picture %.2f s, sound %.2f s of %.2f", v, a, ran))
+            let mp4 = try await MovieFile.mp4(from: mov), (v2, a2) = await lengths(mp4)
+            check(abs(v2 - v) < 0.1 && abs(a2 - a) < 0.1, String(format: "the MP4: picture %.2f s, sound %.2f s", v2, a2))
+            try? FileManager.default.removeItem(at: mp4)
+        } catch { check(false, "\(error)") }
+        try? FileManager.default.removeItem(at: mov)
+        ended.signal()
+    }
+    while ended.wait(timeout: .now()) == .timedOut { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05)) }
 
 default:
     print("unknown test"); exit(2)

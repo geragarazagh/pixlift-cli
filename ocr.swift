@@ -936,11 +936,14 @@ let spelling: Void = {
     let own = (["en", "ru", "uk"] + Locale.preferredLanguages.map { String($0.prefix { $0 != "-" }) })
     let languages = Array(Set(own)).filter { l in checker.availableLanguages.contains { $0 == l || $0.hasPrefix(l + "_") } }
     let cyrillic = Set(["ru", "uk", "be", "bg", "sr", "mk"])
+    // One that takes what is no word in its letters says nothing (macOS 27: Greek, Hebrew, Arabic, Korean, Hindi, Polish take
+    // every Latin one): with it «well-known» was joined into «wellknown».
+    let judges = languages.filter { l in checker.checkSpelling(of: cyrillic.contains(l) ? "щжфхцз" : "xqzvbnk", startingAt: 0, language: l, wrap: false, inSpellDocumentWithTag: 0, wordCount: nil).length > 0 }
     isWord = { word in
         lock.lock(); defer { lock.unlock() }
         // A dictionary lets through whatever is not in its letters: to the English one every Russian word is right.
         let own = word.unicodeScalars.contains { (0x0400...0x04FF).contains($0.value) }
-        return languages.contains { cyrillic.contains($0) == own && checker.checkSpelling(of: word, startingAt: 0, language: $0, wrap: false, inSpellDocumentWithTag: 0, wordCount: nil).length == 0 }
+        return judges.contains { cyrillic.contains($0) == own && checker.checkSpelling(of: word, startingAt: 0, language: $0, wrap: false, inSpellDocumentWithTag: 0, wordCount: nil).length == 0 }
     }
 }()
 

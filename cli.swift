@@ -414,7 +414,7 @@ private func pixAction(_ word: String) -> Action? {
         guard let on = ["on": true, "off": false][word] else { pixFail(usage) }
         let ran = pixRunning()
         // Either way Pixlift is quit and started again, which would end a recording nobody asked to end.
-        if ran, on != (pixLogin.status == .enabled), RecordingIPC.state() == true { pixFail("A recording is running: Open at Login can be changed once it has ended.") }
+        if ran, on ? pixLogin.status != .enabled : [.enabled, .requiresApproval].contains(pixLogin.status), RecordingIPC.state() == true { pixFail("A recording is running: Open at Login can be changed once it has ended.") }
         do {
             if on {
                 if pixLogin.status == .requiresApproval {

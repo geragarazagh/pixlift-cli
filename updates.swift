@@ -73,7 +73,7 @@ extension URLSessionConfiguration {
         if running && waitingInstall == nil && waitingReady == nil { return reply("Checking for updates…", "progress") }
         guard updater != nil else { return reply("Updates are off (Sparkle did not start).", "error") }
         if waitingInstall != nil || waitingReady != nil {
-            return reply("Pixlift \(found ?? "update") is downloaded; it installs when the recording ends.", "waiting", version: found)
+            return reply("Pixlift \(found ?? "update") is downloaded; it installs when Pixlift is free (a recording, a crosshair).", "waiting", version: found)
         }
         guard updater.canCheckForUpdates else { return reply("An update is already being checked or installed; try again in a minute.", "error") }
         updater.checkForUpdates()
@@ -123,7 +123,7 @@ extension URLSessionConfiguration {
         guard recording() else {
             return reply("Installing Pixlift \(version); it restarts by itself.", "installing", version: found ?? "new")
         }
-        reply("Pixlift \(version) is downloaded; it installs when the recording ends.", "waiting", version: found)
+        reply("Pixlift \(version) is downloaded; it installs when Pixlift is free (a recording, a crosshair).", "waiting", version: found)
         await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in waitingReady = c }
     }
 

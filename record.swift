@@ -432,6 +432,9 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
         queue.sync { core?.stats ?? lastStats }
     }
 
+    /// It ended because its file could not be written on.
+    var writerFailed: Bool { queue.sync { core?.writerFailed ?? false } }
+
     /// After stop(): the microphone went away during the recording and there was no other.
     var endedWithoutMicrophone: Bool { queue.sync { lostMicrophone } }
     /// After stop(): there was a microphone, and in more than ten seconds (a Bluetooth one takes a few to wake) not a sound
@@ -511,7 +514,7 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
                     c.resume(returning: true)
                     return
                 }
-                core.mic?.startRunning()
+                core.startMicrophone()
                 c.resume(returning: false)
             }
         }
@@ -534,8 +537,8 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
                     c.resume(throwing: NSError(domain: "Pixlift", code: 3, userInfo: [NSLocalizedDescriptionKey: "No frame was recorded"]))
                     return
                 }
-                core.mic?.stopRunning()
                 core.stopping = true
+                core.stopMicrophone()
                 self.lostMicrophone = core.microphoneLost
                 self.silentMicrophone = core.mic != nil && core.micSound.silent && core.mixer.map { (end - $0.start).seconds > 10 } ?? false
                 guard let mixer = core.mixer else {
@@ -565,8 +568,10 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
                 // before it starts raises.
                 core.writer.endSession(atSourceTime: max(end, mixer.start))
                 core.video.markAsFinished(); core.audio.markAsFinished()
-                core.writer.finishWriting {
-                    let ok = core.writer.status == .completed
+                // Ten minutes for a disk that does not answer: what is in the file up to its last fragment is delivered then.
+                let once = Once()
+                let done = { (ok: Bool) in
+                    guard once.first() else { return }
                     let err = core.writer.error ?? NSError(domain: "Pixlift", code: 4)
                     self.queue.async {
                         self.lastStats = core.stats
@@ -574,6 +579,8 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
                         if ok { c.resume() } else { c.resume(throwing: err) }
                     }
                 }
+                core.writer.finishWriting { done(core.writer.status == .completed) }
+                DispatchQueue.global().asyncAfter(deadline: .now() + 600) { done(false) }
             }
         }
     }
@@ -584,6 +591,19 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
         private let onSystemStop: (@Sendable (String?) -> Void)?
         var stream: SCStream!
         var mic: AVCaptureSession?
+        /// The microphone is switched on and off here, never on `queue`: a device that hangs (a Bluetooth one going away) held the
+        /// recorder with it, and the movie was not finished.
+        private let micQueue = DispatchQueue(label: "com.geragaraza.pixlift.microphone")
+        private var micStarted = false
+        func startMicrophone() {
+            guard let mic else { return }
+            micStarted = true
+            micQueue.async { mic.startRunning() }
+        }
+        func stopMicrophone() {
+            guard let mic else { return }
+            micQueue.async { mic.stopRunning() }
+        }
         var microphoneLost = false
         private var micWatch: NSObjectProtocol?
         let writer: AVAssetWriter
@@ -593,7 +613,7 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
         var pending: [CMSampleBuffer] = []
         var stopping = false
         var streamEnded = false
-        private var writerFailed = false
+        private(set) var writerFailed = false
         private var silenced = false   // ended by itself: no microphone comes back on
         var stats = RecordingStats()
         private let onMicrophone: (@Sendable (Bool) -> Void)?
@@ -714,7 +734,7 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
                 session.beginConfiguration()
                 session.addInput(input)
                 session.commitConfiguration()
-                if !session.isRunning { session.startRunning() }
+                micQueue.async { if !session.isRunning { session.startRunning() } }
                 microphoneLost = false
                 micSound = SilenceWatch(after: micSound)   // another one: heard or not anew
                 return
@@ -785,8 +805,8 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
         private func tick(_ now: CMTime) {
             guard !stopping, !silenced, writer.status == .writing else { return }
             keepFragments(now)
-            // Buffers may stop coming altogether.
-            if let mic, mic.isRunning, !microphoneLost, micSound.take(nil, at: now.seconds) { onMicrophone?(false) }
+            // Buffers may stop coming altogether, also of a session that has ended by itself.
+            if micStarted, !microphoneLost, micSound.take(nil, at: now.seconds) { onMicrophone?(false) }
         }
 
         /// The last frame once more at the stop: the picture ended with it, a second into twelve of a screen that stood still, and
@@ -845,10 +865,10 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
         }
 
         /// The recording ended by itself: the microphone goes off now, not when the app gets to stop(), which waits for the
-        /// main thread and so for an open alert. After the current buffer: this may run inside the session's own callback.
+        /// main thread and so for an open alert.
         private func silence() {
             silenced = true
-            queue.async { self.mic?.stopRunning() }
+            stopMicrophone()
         }
     }
 }

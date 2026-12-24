@@ -175,7 +175,9 @@ func report(_ title: String, _ details: String, copy: Bool = true, sound: Bool =
 enum Faults {
     static let key = "faults"
     static func add(_ title: String, _ details: String, to d: UserDefaults = .standard, now: Date = Date()) {
-        d.set(Array((list(d, now: now) + [["date": now, "title": title, "details": details]]).suffix(20)), forKey: key)
+        // The same again takes the place of the last one: a key refused at every start pushed out where a lost recording lies.
+        let others = list(d, now: now).filter { $0["title"] as? String != title || $0["details"] as? String != details }
+        d.set(Array((others + [["date": now, "title": title, "details": details]]).suffix(20)), forKey: key)
     }
     static func list(_ d: UserDefaults, now: Date = Date()) -> [[String: Any]] {
         (d.array(forKey: key) as? [[String: Any]] ?? []).filter { ($0["date"] as? Date).map { now.timeIntervalSince($0) < 7 * 86400 } ?? false }

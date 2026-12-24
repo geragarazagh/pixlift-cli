@@ -16,6 +16,7 @@ $t socket
 $t formats
 $t gate
 $t rules
+$t rules -AppleLanguages '(en, el, he, pl)'   # their dictionaries take every Latin word
 $t fallback $tmp $1
 $t mix $tmp/mix.wav
 echo Done

@@ -60,11 +60,14 @@ enum Action: CaseIterable {
     var samplerSession = 0
     private var textSession = 0   // the last Copy Text asked for
     var interactive = false {      // a crosshair or window picker of screencapture is up
-        didSet { if oldValue && !interactive { Updates.shared.recordingStopped() } }
+        didSet { if oldValue && !interactive { freed() } }
     }
     private var readingText = 0 {  // Copy Text at work: its text is not on the clipboard yet
-        didSet { if readingText == 0 { Updates.shared.recordingStopped() } }
+        didSet { if quitWaits { quitWhenDelivered() } else { freed() } }
     }
+    /// An update may wait for this. Asked a moment later: a portion just selected begins its recording first, and what is to be
+    /// told of a recording is told.
+    private func freed() { DispatchQueue.main.async { Updates.shared.recordingStopped() } }
     let crosshair = Crosshair()
     private var selecting: Action? // whose crosshair it is: only the same key pressed again takes the last portion
     private enum RecordingState {
@@ -85,6 +88,7 @@ enum Action: CaseIterable {
         didSet {
             publishRecordingState(); keepAwake()
             if case .stopping = recordingState { controlServer?.setSaving(true) } else { controlServer?.setSaving(false) }
+            if case .idle = recordingState { freed() }
         }
     }
     private var awake: NSObjectProtocol?
@@ -114,6 +118,8 @@ enum Action: CaseIterable {
         }
     }
 
+    private var isBusy: Bool { if case .idle = recordingState { return false } else { return true } }
+
     init(pasteboard: NSPasteboard, enableControlServer: Bool = true) {
         clipboard = Clipboard(pasteboard)
         clipboardFiles = ClipboardFiles(pasteboard: pasteboard)
@@ -125,7 +131,6 @@ enum Action: CaseIterable {
         guard force || active != lastBroadcastRecording else { return }
         lastBroadcastRecording = active
         keys?.recording = active
-        if !active { Updates.shared.recordingStopped() }
         controlServer?.setRecording(active)
         if enableControlServer {
             RecordingIPC.broadcast(recording: active)
@@ -170,8 +175,8 @@ enum Action: CaseIterable {
     }
 
     func applicationDidFinishLaunching(_ n: Notification) {
-        // An update quits the app: not under a recording, and not under a crosshair, whose picture would be lost.
-        Updates.shared.recording = { [weak self] in self.map { $0.isRecordingActive || $0.interactive || $0.readingText > 0 || $0.delivering > 0 } ?? false }
+        // An update quits the app: not under a recording or while it is saved, and not under a crosshair, whose picture would be lost.
+        Updates.shared.recording = { [weak self] in self.map { $0.isBusy || $0.interactive || $0.readingText > 0 || $0.delivering > 0 } ?? false }
         Updates.shared.start()   // the daily check, silent (updates.swift)
         RecordingOrder.shared.listen()   // which recording ⌘Esc cancels when STT records too
         destinations.migrate(macOS: Destinations.macOSPrefs())   // before `launched` is set: it tells 0.1 upgraders apart
@@ -205,28 +210,33 @@ enum Action: CaseIterable {
     /// still up is let go: it would wait for a click).
     private var delivering = 0 {
         didSet {
-            guard delivering == 0 else { return }
-            Updates.shared.recordingStopped()
-            if quitWaits { quitWaits = false; NSApp.reply(toApplicationShouldTerminate: true) }
+            if quitWaits { quitWhenDelivered() } else { freed() }
         }
     }
     private var quitWaits = false
+    /// A quit answers once no screenshot and no text is on its way any more; nothing new is recorded meanwhile.
+    private func quitWhenDelivered() {
+        terminating = true
+        quitWaits = delivering > 0 || readingText > 0
+        if !quitWaits { NSApp.reply(toApplicationShouldTerminate: true) }
+    }
+    private var shots = 0, lastShot = (count: -1, shot: 0)   // the last screenshot that went to the clipboard
 
     // Quit while recording: the file is finished and delivered first.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         switch recordingState {
         case .idle:
-            guard delivering > 0, !interactive else { return .terminateNow }
-            quitWaits = true
+            guard delivering > 0 || readingText > 0 else { return .terminateNow }
+            quitWhenDelivered()
             return .terminateLater
         case .recording(let r, let started, _):
             terminating = true
             let task = beginStopping(r, started: started)
-            Task { await task.value; NSApp.reply(toApplicationShouldTerminate: true) }
+            Task { await task.value; quitWhenDelivered() }
             return .terminateLater
         case .stopping(let task):
             terminating = true
-            Task { await task.value; NSApp.reply(toApplicationShouldTerminate: true) }
+            Task { await task.value; quitWhenDelivered() }
             return .terminateLater
         case .starting(_, let startTask):
             terminating = true
@@ -235,7 +245,7 @@ enum Action: CaseIterable {
                 if case .stopping(let stopTask) = self.recordingState {
                     await stopTask.value
                 }
-                NSApp.reply(toApplicationShouldTerminate: true)
+                quitWhenDelivered()
             }
             return .terminateLater
         }
@@ -326,27 +336,36 @@ enum Action: CaseIterable {
         if kind != .screen { interactive = true }
         if kind == .area { selecting = .area }
         let temp = FileManager.default.temporaryDirectory.appendingPathComponent("pixlift-\(UUID().uuidString).png")
-        delivering += 1   // from here on the picture is somewhere on its way
+        var counted = kind == .screen   // from here on the picture is somewhere on its way; one of a crosshair, once it is taken
+        if counted { delivering += 1 }
         Task {
-            defer { delivering -= 1 }
+            defer { if counted { delivering -= 1 } }
             let taken = kind == .area ? await crosshair.select(kind.arguments, to: temp) : await screencapture(kind.arguments, to: temp)
-            if kind != .screen { interactive = false; selecting = nil }
+            if kind != .screen {
+                if taken { counted = true; delivering += 1 }
+                interactive = false; selecting = nil
+            }
             guard taken else {
                 // Esc, which the whole screen has not: there the program failed (a full disk, a display just unplugged).
-                if kind == .screen { report("\(appName): \(L("The screenshot was not saved"))", L("macOS made no picture.")) }
+                if kind == .screen { report("\(appName): \(L("The screenshot was not saved"))", L("macOS made no picture."), sound: !isRecording) }
                 return
             }
             // Bound for another disk it is copied there off the main thread, as a recording is: a slow one held every key.
             let date = Date()
             var near: URL?, refused: Error?
             let before = clipboard.pasteboard.changeCount
+            shots += 1
+            let shot = shots
             if let (folder, _) = destinations.folder(.shot) {
                 do { near = try await MovieFile.bring(temp, to: folder, noted: false) } catch { refused = error }
             }
-            let copying = near == nil || clipboard.pasteboard.changeCount == before
+            // Something newer on the clipboard stays, but for an earlier screenshot of Pixlift's own that landed meanwhile.
+            let count = clipboard.pasteboard.changeCount
+            let copying = count == before || count == lastShot.count && lastShot.shot < shot
             defer { if near != nil { try? FileManager.default.removeItem(at: temp) } }
             do {
                 try place(near ?? temp, .shot, date: date, ext: "png", refused: refused, copying: copying)
+                if clipboard.pasteboard.changeCount != count { lastShot = (clipboard.pasteboard.changeCount, shot) }
                 if !isRecording { AudioServicesPlaySystemSound(shutter) }
             } catch {
                 try? FileManager.default.removeItem(at: near ?? temp)
@@ -470,7 +489,7 @@ enum Action: CaseIterable {
     /// The microphone gives nothing while the recording runs: heard now, when it can still be plugged in or turned on.
     private func microphoneTrouble(gone: Bool) {
         guard isRecording else { return }
-        report(gone ? L("The microphone was disconnected") : L("The microphone gives no sound"), L("The recording goes on with the Mac’s sound only."))
+        report(gone ? L("The microphone was disconnected") : L("The microphone gives no sound"), gone ? L("The recording goes on with the Mac’s sound only.") : L("The recording goes on."))
     }
 
     private func handleSystemStop(generation: UInt64, reason: String?) {
@@ -479,6 +498,7 @@ enum Action: CaseIterable {
             systemStoppedGeneration = generation
             systemStopReason = reason
         case .recording(let r, let started, let current) where current == generation:
+            if reason != nil || r.writerFailed { NSSound.beep() }   // now: the saving may take minutes, and the person thinks it still records
             beginStopping(r, started: started, ended: reason)
         default:
             break
@@ -500,6 +520,8 @@ enum Action: CaseIterable {
         guard !movies.isEmpty else { return }
         Task {
             var kept: [String] = [], lost: [String] = []
+            // Cut short a moment ago: the person thinks it still records.
+            let justNow = movies.contains { ((try? $0.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate).map { Date().timeIntervalSince($0) < 600 } ?? false }
             for left in movies {
                 let date = MovieFile.created(left)
                 guard let mov = MovieFile.claim(left) else { continue }   // another copy took it
@@ -516,7 +538,7 @@ enum Action: CaseIterable {
                 if let near { try? FileManager.default.removeItem(at: saved == nil ? near : file) }
                 if let saved { kept.append(saved.path) } else { lost.append(file.path) }
             }
-            if !kept.isEmpty { report("\(appName): \(L("A recording cut short was saved"))", kept.joined(separator: "\n"), sound: false) }
+            if !kept.isEmpty { report("\(appName): \(L("A recording cut short was saved"))", kept.joined(separator: "\n"), sound: justNow) }
             if !lost.isEmpty { report("\(appName): \(L("A recording cut short could not be saved"))", lost.joined(separator: "\n")) }
         }
     }
@@ -537,6 +559,7 @@ enum Action: CaseIterable {
         if terminating {
             for n in notes { Faults.add(n.title, n.details) }   // `status` has them at once, with Pixlift gone
             UserDefaults.standard.synchronize()
+            if !notes.isEmpty { NSSound.beep() }
             return
         }
         for n in notes { report("\(appName): \(n.title)", n.details) }
