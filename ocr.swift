@@ -33,6 +33,8 @@ struct Line: @unchecked Sendable {   // boxOf reads Vision's finished answer
     var text: String
     var box: CGRect
     var boxOf: (Range<String.Index>) -> CGRect?
+    /// Vision's own word for it: 0.3 is what it says of an icon read as letters.
+    var sure = true
 }
 
 func alnum(_ lines: [Line]) -> Int {
@@ -196,7 +198,7 @@ func read(_ image: CGImage, language: String? = nil) async throws -> [Line] {
         try VNImageRequestHandler(cgImage: image).perform([r])
         return (r.results ?? []).compactMap { o in
             guard let t = o.topCandidates(1).first else { return nil }
-            return Line(text: t.string, box: o.boundingBox, boxOf: { (try? t.boundingBox(for: $0))?.boundingBox })
+            return Line(text: t.string, box: o.boundingBox, boxOf: { (try? t.boundingBox(for: $0))?.boundingBox }, sure: t.confidence >= 0.5)
         }
     }
 }
@@ -211,7 +213,7 @@ func readNow(_ image: CGImage, language: String?) async throws -> [Line] {
     if let language { r.recognitionLanguages = [Locale.Language(identifier: language)] }
     return try await r.perform(on: image).compactMap { o in
         guard let t = o.topCandidates(1).first else { return nil }
-        return Line(text: t.string, box: o.boundingBox.cgRect, boxOf: { t.boundingBox(for: $0)?.boundingBox.cgRect })
+        return Line(text: t.string, box: o.boundingBox.cgRect, boxOf: { t.boundingBox(for: $0)?.boundingBox.cgRect }, sure: t.confidence >= 0.5)
     }
 }
 
@@ -409,23 +411,43 @@ func withTiles(_ lines: [Line], of image: CGImage) async throws -> [Line] {
                 let map = { (b: CGRect) in CGRect(x: (t.minX + b.minX * t.width) / CGFloat(w), y: 1 - (t.minY + (1 - b.minY) * t.height) / CGFloat(h),
                                                   width: b.width * t.width / CGFloat(w), height: b.height * t.height / CGFloat(h)) }
                 let inTile = (try? await read(upscaled(c, 1.5))) ?? []
-                return (i, inTile.map { l in Line(text: l.text, box: map(l.box), boxOf: { l.boxOf($0).map(map) }) })
+                return (i, inTile.map { l in Line(text: l.text, box: map(l.box), boxOf: { l.boxOf($0).map(map) }, sure: l.sure) })
             }
         }
         return try await group.reduce(into: [(Int, [Line])]()) { $0.append($1) }.sorted { $0.0 < $1.0 }.flatMap(\.1)
     }
+    return adding(found, to: lines, longerWins: true)
+}
+
+/// The lines of another reading of the same picture that this one missed, each in its place.
+func adding(_ found: [Line], to lines: [Line], longerWins: Bool) -> [Line] {
     func same(_ a: CGRect, _ b: CGRect) -> Bool {
         let i = a.intersection(b)
         return !i.isNull && i.width * i.height > 0.5 * min(a.width * a.height, b.width * b.height)
     }
     var out = lines
-    for l in found.sorted(by: { $0.text.count > $1.text.count }) {
+    // Not an icon taken for a Chinese or Arabic letter: in a text without such letters one of them switches the columns off.
+    func foreign(_ l: Line) -> Bool { l.text.contains(where: isForeign) }
+    let others = lines.contains { $0.sure && foreign($0) }
+    for l in found.sorted(by: { $0.text.count > $1.text.count }) where l.sure || others || !foreign(l) {
         if let n = out.firstIndex(where: { same($0.box, l.box) }) {
-            if l.text.count > out[n].text.count { out[n] = l }
+            if longerWins, l.sure || !out[n].sure, l.text.count > out[n].text.count { out[n] = l }
         } else {
             // A new line goes under the nearest line above it in its column.
             let above = out.lastIndex { $0.box.midY > l.box.midY && $0.box.minX < l.box.maxX && l.box.minX < $0.box.maxX }
-            let at = above.map { $0 + 1 } ?? out.firstIndex { $0.box.midY < l.box.midY } ?? out.count
+            // With none above, over the nearest below: the first number of a column of them stood before the whole text.
+            let below = out.firstIndex { $0.box.midY < l.box.midY && $0.box.minX < l.box.maxX && l.box.minX < $0.box.maxX }
+            var at = above.map { $0 + 1 } ?? below ?? out.firstIndex { $0.box.midY < l.box.midY } ?? out.count
+            func beside(_ n: Int, _ o: CGRect) -> Bool { abs(out[n].box.midY - o.midY) < min(out[n].box.height, o.height) / 2 }
+            if let below, below > 0, !beside(below - 1, out[below].box), !beside(below - 1, l.box) {
+                at = max(at, below)   // read column by column: right over the next line of its own, not under the heading of both
+            } else {
+                // Read row by row (a contents page), a line goes among its own row: behind the whole row above it, before the whole row below.
+                if let above { while at < out.count, beside(at, out[above].box), out[at].box.minX >= out[above].box.maxX { at += 1 } }
+                else if let below { while at > 0, beside(at - 1, out[below].box), out[at - 1].box.maxX <= out[below].box.minX { at -= 1 } }
+                while at < out.count, beside(at, l.box), out[at].box.maxX <= l.box.minX { at += 1 }
+                while at > 0, beside(at - 1, l.box), out[at - 1].box.minX >= l.box.maxX { at -= 1 }
+            }
             out.insert(l, at: at)
         }
     }
@@ -449,11 +471,13 @@ func recognizeBest(_ image: CGImage, structure: Bool = true) async throws -> [St
     let doc = await found, aspect = CGFloat(image.width) / CGFloat(image.height)
     if structure { _ = spelling }
     func lines(_ rows: [TextRow]) -> [String] { structure ? unwrapped(rows, aspect: aspect) : rows.map(\.text) }
+    // A short line («s = 0», the «3» of a contents page) is seen in one pass and not in the other: before, it was lost with
+    // the pass that lost, and the text had a hole nobody was told of (OCR.app, 2026-12-24).
     if b.count > a.count && Double(alnum(b)) > Double(alnum(a)) * 1.15 {
-        let pieces = split(b, by: doc, aspect: aspect)
+        let pieces = split(adding(a, to: b, longerWins: false), by: doc, aspect: aspect)
         return lines(arrange(pieces.map(\.line), pieces.map(\.slot), pieces.map(\.line.text), by: doc, aspect: aspect))
     }
-    let pieces = split(try await withTiles(a, of: image), by: doc, aspect: aspect)
+    let pieces = split(try await withTiles(adding(b, to: a, longerWins: false), of: image), by: doc, aspect: aspect)
     return lines(arrange(pieces.map(\.line), pieces.map(\.slot), try await restoreForeign(pieces.map(\.line), in: big), by: doc, aspect: aspect))
 }
 
@@ -645,7 +669,7 @@ func split(_ lines: [Line], by doc: Layout?, aspect: CGFloat) -> [(line: Line, s
                       let hi = line.text.index(lo, offsetBy: n, limitedBy: g.range.upperBound) else { return nil }
                 return lo..<hi
             }
-            return (Line(text: text, box: line.boxOf(g.range) ?? line.box, boxOf: { back($0).flatMap(line.boxOf) }), g.slot)
+            return (Line(text: text, box: line.boxOf(g.range) ?? line.box, boxOf: { back($0).flatMap(line.boxOf) }, sure: line.sure), g.slot)
         }
     }
 }
