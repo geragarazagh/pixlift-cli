@@ -1059,7 +1059,7 @@ actor Engine {
         // A macOS that reads the card its own way fails it with sound models too (27.3, 2026-12-22), and then every launch threw the
         // models away and compiled them three times, with Copy Text waiting. Rebuilt in vain once, not again on this macOS
         // for a week: a full disk fails it too, and a cache may break later.
-        let system = ProcessInfo.processInfo.operatingSystemVersionString, key = "selfTestFailedOn"
+        let system = ProcessInfo.processInfo.operatingSystemVersionString, key = "selfTestFailedOn"   // nosemgrep (the name of a settings key, not a secret)
         let failed = UserDefaults.standard.dictionary(forKey: key)
         let inVain = failed?["system"] as? String == system && (failed?["date"] as? Date).map { Date().timeIntervalSince($0) < 7 * 86400 } ?? false
         for attempt in 1...3 {
@@ -1073,7 +1073,7 @@ actor Engine {
                 break
             }
         }
-        if failure != nil { UserDefaults.standard.set(["system": system, "date": Date()], forKey: key) }
+        if failure != nil { UserDefaults.standard.set(["system": system, "date": Date()], forKey: key) }   // nosemgrep (the macOS build and a date in the app's own defaults, nothing private)
         // The document reader compiles its own model on first use (tables and columns); now, not on the first copy.
         // Before macOS 26 there is none, and no card is drawn for it.
         if #available(macOS 26, *) { _ = await layout(of: card(cardTexts[0], points: 13)) }

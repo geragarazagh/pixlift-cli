@@ -173,7 +173,7 @@ func report(_ title: String, _ details: String, copy: Bool = true, sound: Bool =
 
 /// The faults of the last seven days, twenty at most, newest last.
 enum Faults {
-    static let key = "faults"
+    static let key = "faults"   // nosemgrep (the name of a settings key, not a secret)
     static func add(_ title: String, _ details: String, to d: UserDefaults = .standard, now: Date = Date()) {
         // The same again on one day takes the place of the last one: a key refused at every start pushed out where a lost recording lies.
         let others = list(d, now: now).filter { f in
