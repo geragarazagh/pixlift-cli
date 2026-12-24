@@ -416,6 +416,8 @@ case "rules":
     check(Faults.list(fd).count == 20 && Faults.list(fd).last?["title"] as? String == "n24", "a week of faults, twenty at most")
     Faults.add("lost", "where it lies", to: fd, now: now); for _ in 0..<30 { Faults.add("key", "refused", to: fd, now: now) }
     check(Faults.list(fd).contains { $0["title"] as? String == "lost" } && Faults.list(fd).last?["title"] as? String == "key", "the same fault again pushes no other out")
+    Faults.add("key", "refused", to: fd, now: now.addingTimeInterval(-3 * 86400)); Faults.add("key", "refused", to: fd, now: now)
+    check(Faults.list(fd).filter { $0["title"] as? String == "key" }.count == 2, "but another day's stays")
     dropDefaults()
 case "gate":
     // Vision's queues, without Vision. Ten requests behind two that never end: one goes in each time nothing has moved

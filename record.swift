@@ -432,9 +432,6 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
         queue.sync { core?.stats ?? lastStats }
     }
 
-    /// It ended because its file could not be written on.
-    var writerFailed: Bool { queue.sync { core?.writerFailed ?? false } }
-
     /// After stop(): the microphone went away during the recording and there was no other.
     var endedWithoutMicrophone: Bool { queue.sync { lostMicrophone } }
     /// After stop(): there was a microphone, and in more than ten seconds (a Bluetooth one takes a few to wake) not a sound
@@ -514,8 +511,7 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
                     c.resume(returning: true)
                     return
                 }
-                core.startMicrophone()
-                c.resume(returning: false)
+                core.startMicrophone { c.resume(returning: false) }
             }
         }
     }
@@ -568,10 +564,9 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
                 // before it starts raises.
                 core.writer.endSession(atSourceTime: max(end, mixer.start))
                 core.video.markAsFinished(); core.audio.markAsFinished()
-                // Ten minutes for a disk that does not answer: what is in the file up to its last fragment is delivered then.
-                let once = Once()
-                let done = { (ok: Bool) in
-                    guard once.first() else { return }
+                // No time limit: a disk that is only slow would lose what is still to be written.
+                core.writer.finishWriting {
+                    let ok = core.writer.status == .completed
                     let err = core.writer.error ?? NSError(domain: "Pixlift", code: 4)
                     self.queue.async {
                         self.lastStats = core.stats
@@ -579,8 +574,6 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
                         if ok { c.resume() } else { c.resume(throwing: err) }
                     }
                 }
-                core.writer.finishWriting { done(core.writer.status == .completed) }
-                DispatchQueue.global().asyncAfter(deadline: .now() + 600) { done(false) }
             }
         }
     }
@@ -591,18 +584,26 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
         private let onSystemStop: (@Sendable (String?) -> Void)?
         var stream: SCStream!
         var mic: AVCaptureSession?
-        /// The microphone is switched on and off here, never on `queue`: a device that hangs (a Bluetooth one going away) held the
-        /// recorder with it, and the movie was not finished.
+        /// Everything done to the microphone's session is done here, never on `queue`: a device that hangs (a Bluetooth one going
+        /// away) held the recorder with it, and the movie was not finished. In one place, since a session started or stopped
+        /// between another thread's beginConfiguration and commitConfiguration raises.
         private let micQueue = DispatchQueue(label: "com.geragaraza.pixlift.microphone")
-        private var micStarted = false
-        func startMicrophone() {
-            guard let mic else { return }
+        private var micStarted = false            // on `queue`
+        nonisolated(unsafe) private var micOff = false   // on `micQueue`
+        /// `then` once it runs, or three seconds later when the device does not answer.
+        func startMicrophone(then: @escaping @Sendable () -> Void) {
+            guard let mic else { return then() }
             micStarted = true
-            micQueue.async { mic.startRunning() }
+            let once = Once()
+            micQueue.async { [weak self] in
+                if self?.micOff == false { mic.startRunning() }
+                if once.first() { then() }
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 3) { if once.first() { then() } }
         }
         func stopMicrophone() {
             guard let mic else { return }
-            micQueue.async { mic.stopRunning() }
+            micQueue.async { [weak self] in self?.micOff = true; mic.stopRunning() }
         }
         var microphoneLost = false
         private var micWatch: NSObjectProtocol?
@@ -613,7 +614,7 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
         var pending: [CMSampleBuffer] = []
         var stopping = false
         var streamEnded = false
-        private(set) var writerFailed = false
+        private var writerFailed = false
         private var silenced = false   // ended by itself: no microphone comes back on
         var stats = RecordingStats()
         private let onMicrophone: (@Sendable (Bool) -> Void)?
@@ -714,33 +715,38 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
             ticker?.cancel()
         }
 
-        // MARK: the microphone unplugged (on `queue`)
+        // MARK: the microphone unplugged
 
-        private func microphoneGone(_ id: String) {
-            guard !stopping, !silenced, let session = mic,
-                  let old = session.inputs.compactMap({ $0 as? AVCaptureDeviceInput }).first(where: { $0.device.uniqueID == id }) else { return }
-            session.beginConfiguration()
-            session.removeInput(old)
-            session.commitConfiguration()
-            microphoneLost = true
-            takeDefaultMicrophone(tries: 10)
+        private func microphoneGone(_ id: String) {   // on `queue`
+            guard !stopping, !silenced, let session = mic else { return }
+            micQueue.async { [weak self] in
+                guard let self, !self.micOff,
+                      let old = session.inputs.compactMap({ $0 as? AVCaptureDeviceInput }).first(where: { $0.device.uniqueID == id }) else { return }
+                session.beginConfiguration()
+                session.removeInput(old)
+                session.commitConfiguration()
+                self.queue.async { self.microphoneLost = true }
+                self.takeDefaultMicrophone(session, tries: 10)
+            }
         }
 
-        /// macOS may need a moment to settle on another default input: asked again every half second, ten times.
-        private func takeDefaultMicrophone(tries: Int) {
-            guard !stopping, !silenced, let session = mic, session.inputs.isEmpty else { return }
+        /// macOS may need a moment to settle on another default input: asked again every half second, ten times. On `micQueue`.
+        private func takeDefaultMicrophone(_ session: AVCaptureSession, tries: Int) {
+            guard !micOff, session.inputs.isEmpty else { return }
             if let device = AVCaptureDevice.default(for: .audio), device.isConnected,
                let input = try? AVCaptureDeviceInput(device: device), session.canAddInput(input) {
                 session.beginConfiguration()
                 session.addInput(input)
                 session.commitConfiguration()
-                micQueue.async { if !session.isRunning { session.startRunning() } }
-                microphoneLost = false
-                micSound = SilenceWatch(after: micSound)   // another one: heard or not anew
+                if !session.isRunning { session.startRunning() }
+                queue.async {
+                    self.microphoneLost = false
+                    self.micSound = SilenceWatch(after: self.micSound)   // another one: heard or not anew
+                }
                 return
             }
             guard tries > 1 else { onMicrophone?(true); return }
-            queue.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.takeDefaultMicrophone(tries: tries - 1) }
+            micQueue.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.takeDefaultMicrophone(session, tries: tries - 1) }
         }
 
         func cancelBeforeStart() {
@@ -831,6 +837,7 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
             if !writerFailed {
                 writerFailed = true
                 silence()
+                DispatchQueue.main.async { NSSound.beep() }   // now: the saving may take minutes, and the person thinks it still records
                 onSystemStop?(nil)
             }
             return false

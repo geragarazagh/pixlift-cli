@@ -175,8 +175,10 @@ func report(_ title: String, _ details: String, copy: Bool = true, sound: Bool =
 enum Faults {
     static let key = "faults"
     static func add(_ title: String, _ details: String, to d: UserDefaults = .standard, now: Date = Date()) {
-        // The same again takes the place of the last one: a key refused at every start pushed out where a lost recording lies.
-        let others = list(d, now: now).filter { $0["title"] as? String != title || $0["details"] as? String != details }
+        // The same again on one day takes the place of the last one: a key refused at every start pushed out where a lost recording lies.
+        let others = list(d, now: now).filter { f in
+            f["title"] as? String != title || f["details"] as? String != details || !Calendar.current.isDate(f["date"] as? Date ?? .distantPast, inSameDayAs: now)
+        }
         d.set(Array((others + [["date": now, "title": title, "details": details]]).suffix(20)), forKey: key)
     }
     static func list(_ d: UserDefaults, now: Date = Date()) -> [[String: Any]] {

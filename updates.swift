@@ -5,7 +5,7 @@
 //   release of pixlift-cli. Nothing about the Mac is sent. SUAutomaticallyUpdate and SUAllowsAutomaticUpdates are on in
 //   Info.plist (never written to the settings, which the windowed Pixlift shares through the same bundle id), so Sparkle
 //   downloads a found update in the background and offers it through updater(_:willInstallUpdateOnQuit:...), where it
-//   is installed at once rather than at a quit that a background app never sees (after the recording, if one runs).
+//   is installed at once rather than at a quit that a background app never sees (once Pixlift is idle).
 // - An install quits the app, which ends a running recording, so every install waits for the recording to stop: the daily
 //   one (willInstallUpdateOnQuit) and the one `pixlift-cli update` asks for (showReadyToInstallAndRelaunch), whose command
 //   is told so and returns at once rather than waiting out a recording of an hour.
@@ -73,13 +73,13 @@ extension URLSessionConfiguration {
         if running && waitingInstall == nil && waitingReady == nil { return reply("Checking for updates…", "progress") }
         guard updater != nil else { return reply("Updates are off (Sparkle did not start).", "error") }
         if waitingInstall != nil || waitingReady != nil {
-            return reply("Pixlift \(found ?? "update") is downloaded; it installs when Pixlift is free (a recording, a crosshair).", "waiting", version: found)
+            return reply("Pixlift \(found ?? "update") is downloaded; it installs once Pixlift has finished what it is doing.", "waiting", version: found)
         }
         guard updater.canCheckForUpdates else { return reply("An update is already being checked or installed; try again in a minute.", "error") }
         updater.checkForUpdates()
     }
 
-    // state: progress (more follows), current, waiting (installs when the recording ends), installing, error.
+    // state: progress (more follows), current, waiting (installs once Pixlift is idle), installing, error.
     private func reply(_ message: String, _ state: String, version: String? = nil) {
         guard asked else { return }
         let ids = askedIDs
@@ -123,7 +123,7 @@ extension URLSessionConfiguration {
         guard recording() else {
             return reply("Installing Pixlift \(version); it restarts by itself.", "installing", version: found ?? "new")
         }
-        reply("Pixlift \(version) is downloaded; it installs when Pixlift is free (a recording, a crosshair).", "waiting", version: found)
+        reply("Pixlift \(version) is downloaded; it installs once Pixlift has finished what it is doing.", "waiting", version: found)
         await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in waitingReady = c }
     }
 

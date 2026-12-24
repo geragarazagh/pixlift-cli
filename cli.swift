@@ -138,7 +138,7 @@ private func pixKickstartAfterExit() -> Bool {
     pixOthers().forEach { $0.terminate() }
     if pixWait(30, { !pixRunning() }) { return true }
     guard RecordingIPC.state() != nil else { return false }   // it does not answer: it hangs
-    FileHandle.standardError.write(Data("Pixlift is saving a recording; waiting for it.\n".utf8))
+    FileHandle.standardError.write(Data("Pixlift is finishing what it was doing (a recording takes a while to save); waiting for it.\n".utf8))
     return pixWait(600, { !pixRunning() })
 }
 
