@@ -828,13 +828,14 @@ func fixWord(_ w: Substring) -> String {
     return (fixed.filter(isCyr).count == 0 || fixed.filter(isLat).count == 0) ? fixed : String(w)
 }
 
-// A one-letter Latin word before a Cyrillic one is a Cyrillic preposition ("request y гілці"). Lowercase
-// only: "Vitamin C для" keeps its Latin C. A table row's cells are taken one by one, so a cell's first word counts.
+// A one-letter Latin word before a Cyrillic one is a Cyrillic word ("request y гілці"). Lowercase
+// only: "Vitamin C для" keeps its Latin C. Only letters that are words in Russian or Ukrainian: «x равно 5» keeps its x.
+// A table row's cells are taken one by one, so a cell's first word counts.
 func fixLoneLetters(_ line: String) -> String {
     line.components(separatedBy: "\t").map { cell in
         var words = cell.components(separatedBy: " ")
         for i in words.indices.dropLast() where words[i].count == 1 && words[i + 1].first.map(isCyr) == true {
-            if let c = words[i].first, c.isLowercase, let cyr = latinToCyr[c] { words[i] = String(cyr) }
+            if let c = words[i].first, "aocyi".contains(c), let cyr = latinToCyr[c] { words[i] = String(cyr) }
         }
         return words.joined(separator: " ")
     }.joined(separator: "\t")
