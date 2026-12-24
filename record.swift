@@ -560,6 +560,7 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
                     c.resume(throwing: err)
                     return
                 }
+                core.finishPicture(end)
                 // `end` is the moment of the stop; the first frame may still have come after it, and a session that ends
                 // before it starts raises.
                 core.writer.endSession(atSourceTime: max(end, mixer.start))
@@ -786,6 +787,15 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
             keepFragments(now)
             // Buffers may stop coming altogether.
             if let mic, mic.isRunning, !microphoneLost, micSound.take(nil, at: now.seconds) { onMicrophone?(false) }
+        }
+
+        /// The last frame once more at the stop: the picture ended with it, a second into twelve of a screen that stood still, and
+        /// the sound went on alone.
+        func finishPicture(_ end: CMTime) {
+            let at = end - CMTime(value: 1, timescale: 60)
+            guard let last = lastFrame, at > lastPTS else { return }
+            for _ in 0..<100 where !video.isReadyForMoreMediaData { usleep(2000) }
+            append(last, at: at)
         }
 
         /// A quarter of a second back: a new frame carries the time it was drawn, and comes a moment later.
