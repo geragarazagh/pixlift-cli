@@ -15,6 +15,10 @@
 //   profile at about twice macOS's bit rate: same frames, fewer blocks in fast scrolling of small text.
 // - Frames come only when the screen changes (ScreenCaptureKit's idle frames are skipped), so a still
 //   screen costs almost nothing and the file has a variable frame rate, like macOS's own.
+// - A still screen gives no frames at all, and the writer closes a fragment only up to its last ones: of a minute of one slide
+//   with a voice over it a crash left nothing that plays (measured 2026-12-24). So a screen that stands still for five seconds
+//   has its last frame written again (Core.keepFragments): the same ten seconds then, for some 20 MB a minute of a page full of
+//   text at 3456 x 2234 (at one second 120 MB, no safer).
 // - All three sources run on the host clock, so their timestamps place them on one time line.
 // - A microphone that is unplugged mid-recording (a headset switched off, a monitor's cable) is replaced by the one macOS
 //   uses from then on: the mixer takes any format, and the gap is silence. With none left the rest has the Mac's sound
@@ -128,8 +132,23 @@ enum MovieFile {
             try? FileManager.default.removeItem(at: out)   // the half of it written (a full disk); the movie stays
             throw error
         }
+        // The movie goes only for an MP4 that is as long: a copy that ended early without an error would be all there is.
+        let long = (try? await AVURLAsset(url: mov).load(.duration))?.seconds ?? 0, copied = (try? await AVURLAsset(url: out).load(.duration))?.seconds ?? 0
+        guard copied > 0, copied >= long - 1 else {
+            try? FileManager.default.removeItem(at: out)
+            throw NSError(domain: "Pixlift", code: 5, userInfo: [NSLocalizedDescriptionKey: "The recording could not be converted whole"])
+        }
         try? FileManager.default.removeItem(at: mov)
         return out
+    }
+
+    /// A movie in which nothing plays. A small one is a recording killed before its first fragment; a large one may still hold
+    /// what somebody can recover, and goes to the Trash. True when it went there.
+    static func dropUnreadable(_ url: URL, limit: Int = 1_000_000) -> Bool {
+        let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
+        if size > limit, (try? FileManager.default.trashItem(at: url, resultingItemURL: nil)) != nil { return true }
+        try? FileManager.default.removeItem(at: url)
+        return false
     }
 
     /// Something plays in the file: a movie cut short (a failed writer, a crash) does up to its last fragment.
@@ -276,9 +295,13 @@ final class Mixer {
         return out
     }
 
-    func add(_ sample: CMSampleBuffer, source: Int) {
-        guard let buffer = pcm(sample, source: source), let data = buffer.floatChannelData else { return }
+    /// The buffer's loudest sample; nil when it could not be read.
+    @discardableResult
+    func add(_ sample: CMSampleBuffer, source: Int) -> Float? {
+        guard let buffer = pcm(sample, source: source), let data = buffer.floatChannelData else { return nil }
         let n = Int64(buffer.frameLength)
+        var peak: Float = 0
+        for i in 0..<Int(n) { peak = max(peak, abs(data[0][i]), abs(data[1][i])) }
         var at = Int64((CMSampleBufferGetPresentationTimeStamp(sample) - start).seconds * Mixer.rate)
         if let expected = next[source], abs(at - expected) < Int64(Mixer.rate / 20) { at = expected }
         next[source] = at + n
@@ -288,12 +311,13 @@ final class Mixer {
             left.append(contentsOf: repeatElement(0, count: grow)); right.append(contentsOf: repeatElement(0, count: grow))
         }
         let from = max(at, base)
-        guard from < end else { return }
+        guard from < end else { return peak }
         let skip = Int(from - at), into = Int(from - base)
         for i in 0..<Int(end - from) {
             left[into + i] += data[0][skip + i]
             right[into + i] += data[1][skip + i]
         }
+        return peak
     }
 
     /// Final sound as interleaved float sample buffers, clipped to full scale. `all` at the end.
@@ -338,6 +362,40 @@ struct RecordingStats: Sendable {
     var framesIn = 0, framesWritten = 0, systemBuffers = 0, micBuffers = 0
 }
 
+/// A call to macOS that may never come back, waited for so long and no longer: a recording that was starting or stopping stood
+/// so until Pixlift was killed, deaf to every key. `late` gets a result that comes after the time is up.
+func limited<T: Sendable>(_ seconds: Double, _ what: String, _ work: @escaping @Sendable () async throws -> T, late: (@Sendable (T) -> Void)? = nil) async throws -> T {
+    try await withCheckedThrowingContinuation { (c: CheckedContinuation<T, Error>) in
+        let once = Once()
+        Task.detached {
+            let r: Result<T, Error>
+            do { r = .success(try await work()) } catch { r = .failure(error) }
+            if once.first() { c.resume(with: r) } else if case .success(let v) = r { late?(v) }
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + seconds) {
+            if once.first() { c.resume(throwing: NSError(domain: "Pixlift", code: 6, userInfo: [NSLocalizedDescriptionKey: "macOS did not answer: \(what)"])) }
+        }
+    }
+}
+
+/// Whether a microphone gives sound: buffers come from one switched off, or one in a closed MacBook, too, with nothing in them.
+/// Said once, when ten seconds have passed without any.
+struct SilenceWatch {
+    static let patience = 10.0
+    private var heard = false, since: Double?, told = false
+    /// A buffer that came at `at` (seconds) with this loudest sample; nil asks only for the time gone by. True: say it now.
+    /// Once heard, only buffers that stop coming count: a noise gate gives perfect silence between two sentences.
+    mutating func take(_ peak: Float?, at: Double) -> Bool {
+        if since == nil { since = at }
+        if let peak, heard || peak > 0.00001 { heard = true; since = at; return false }   // -100 dB: any live room is louder
+        guard !told, let since, at - since >= Self.patience else { return false }
+        told = true
+        return true
+    }
+    /// Not a sound in the whole recording.
+    var silent: Bool { !heard }
+}
+
 /// Off-main-thread handle to one screen recording. All AVFoundation / CoreMediaIO / AVAssetWriter
 /// creation, sample handling, stop, and deallocation happen on `queue` so the main thread never
 /// blocks on AudioComponentRegistrar, AVAssetWriter teardown, or AVCaptureSession.
@@ -347,14 +405,18 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
     /// Called when the recording ends by itself; macOS's reason, or nil when there is nothing to tell: the person pressed
     /// macOS's own Stop, or the writer failed, which stop() throws.
     private let onSystemStop: (@Sendable (String?) -> Void)?
+    /// The microphone was unplugged and there is no other, or it has given no sound for ten seconds: said while there is still
+    /// something to be done about it, not after the recording. True: it is gone.
+    private let onMicrophone: (@Sendable (Bool) -> Void)?
     // Accessed exclusively on `queue`.
     private var core: Core?
     private var lastStats = RecordingStats()
     private var lostMicrophone = false
     private var silentMicrophone = false
 
-    init(file: URL, stoppedBySystem: (@Sendable (String?) -> Void)? = nil) {
+    init(file: URL, stoppedBySystem: (@Sendable (String?) -> Void)? = nil, microphone: (@Sendable (Bool) -> Void)? = nil) {
         self.file = file
+        self.onMicrophone = microphone
         self.onSystemStop = stoppedBySystem
     }
 
@@ -370,8 +432,8 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
 
     /// After stop(): the microphone went away during the recording and there was no other.
     var endedWithoutMicrophone: Bool { queue.sync { lostMicrophone } }
-    /// After stop(): there was a microphone, and in more than ten seconds (a Bluetooth one takes a few to wake) not one
-    /// buffer came from it.
+    /// After stop(): there was a microphone, and in more than ten seconds (a Bluetooth one takes a few to wake) not a sound
+    /// came from it.
     var microphoneSilent: Bool { queue.sync { silentMicrophone } }
 
     /// Starts recording a whole display, or a `portion` of it (Portion's coordinates); `microphoneID` nil records the Mac's
@@ -405,7 +467,8 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
                             hz: hz,
                             microphoneID: microphoneID,
                             queue: self.queue,
-                            onSystemStop: self.onSystemStop
+                            onSystemStop: self.onSystemStop,
+                            onMicrophone: self.onMicrophone
                         )
                         self.core = core
                         c.resume(returning: core.stream)
@@ -414,7 +477,8 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
                     }
                 }
             }
-            try await stream.startCapture()
+            nonisolated(unsafe) let s = stream
+            try await limited(30, "start of the recording", { try await s.startCapture() }, late: { Task { try? await s.stopCapture() } })
         } catch {
             startError = error
         }
@@ -459,7 +523,8 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
             let stream: SCStream? = await withCheckedContinuation { c in
                 queue.async { c.resume(returning: self.core?.stream) }
             }
-            try? await stream?.stopCapture()
+            nonisolated(unsafe) let s = stream
+            try? await limited(10, "end of the recording") { try await s?.stopCapture() }   // the file is finished all the same
         }
         try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
             queue.async {
@@ -470,7 +535,7 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
                 core.mic?.stopRunning()
                 core.stopping = true
                 self.lostMicrophone = core.microphoneLost
-                self.silentMicrophone = core.mic != nil && core.stats.micBuffers == 0 && core.mixer.map { (end - $0.start).seconds > 10 } ?? false
+                self.silentMicrophone = core.mic != nil && core.micSound.silent && core.mixer.map { (end - $0.start).seconds > 10 } ?? false
                 guard let mixer = core.mixer else {
                     core.writer.cancelWriting()
                     self.lastStats = core.stats
@@ -528,6 +593,10 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
         private var writerFailed = false
         private var silenced = false   // ended by itself: no microphone comes back on
         var stats = RecordingStats()
+        private let onMicrophone: (@Sendable (Bool) -> Void)?
+        var micSound = SilenceWatch()
+        private var lastFrame: CMSampleBuffer?, lastPTS = CMTime.negativeInfinity
+        private var ticker: DispatchSourceTimer?
 
         init(
             file: URL,
@@ -538,10 +607,12 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
             hz: Int,
             microphoneID: String?,
             queue: DispatchQueue,
-            onSystemStop: (@Sendable (String?) -> Void)?
+            onSystemStop: (@Sendable (String?) -> Void)?,
+            onMicrophone: (@Sendable (Bool) -> Void)?
         ) throws {
             self.queue = queue
             self.onSystemStop = onSystemStop
+            self.onMicrophone = onMicrophone
             // A QuickTime movie with a fragment every 10 s (movieFragmentInterval), as AVCaptureMovieFileOutput writes by
             // default: a crash leaves a movie playable up to the last fragment instead of one with no moov at all (the
             // 54-minute take lost 2026-12-09). Measured on macOS 27.2 the same day: with .mov the finished file is
@@ -617,6 +688,7 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
 
         deinit {
             if let micWatch { NotificationCenter.default.removeObserver(micWatch) }
+            ticker?.cancel()
         }
 
         // MARK: the microphone unplugged (on `queue`)
@@ -643,7 +715,7 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
                 microphoneLost = false
                 return
             }
-            guard tries > 1 else { return }
+            guard tries > 1 else { onMicrophone?(true); return }
             queue.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.takeDefaultMicrophone(tries: tries - 1) }
         }
 
@@ -652,6 +724,7 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
             writer.cancelWriting()
             mic = nil
             stream = nil
+            ticker?.cancel()
         }
 
         // MARK: samples (on `queue`)
@@ -680,8 +753,37 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
             if mixer == nil {
                 writer.startSession(atSourceTime: pts)
                 mixer = Mixer(start: pts)
+                watch()
             }
-            if video.isReadyForMoreMediaData, video.append(sample) { stats.framesWritten += 1 }
+            guard pts > lastPTS else { return }   // older than the frame written again: the writer takes time forwards only
+            lastFrame = sample
+            if video.isReadyForMoreMediaData, video.append(sample) { stats.framesWritten += 1; lastPTS = pts }
+        }
+
+        /// Every second, on `queue`: the last frame again when the screen stands still, and the microphone's silence.
+        private func watch() {
+            let t = DispatchSource.makeTimerSource(queue: queue)
+            t.schedule(deadline: .now() + 1, repeating: 1, leeway: .milliseconds(100))
+            t.setEventHandler { [weak self] in self?.tick(CMClockGetTime(CMClockGetHostTimeClock())) }
+            t.resume()
+            ticker = t
+        }
+
+        private func tick(_ now: CMTime) {
+            guard !stopping, !silenced, writer.status == .writing else { return }
+            keepFragments(now)
+            // Buffers may stop coming altogether.
+            if let mic, mic.isRunning, !microphoneLost, micSound.take(nil, at: now.seconds) { onMicrophone?(false) }
+        }
+
+        /// A quarter of a second back: a new frame carries the time it was drawn, and comes a moment later.
+        private func keepFragments(_ now: CMTime) {
+            let at = now - CMTime(value: 1, timescale: 4)
+            guard let last = lastFrame, (at - lastPTS).seconds >= 4.75, video.isReadyForMoreMediaData else { return }
+            var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: at, decodeTimeStamp: .invalid), again: CMSampleBuffer?
+            guard CMSampleBufferCreateCopyWithNewTiming(allocator: nil, sampleBuffer: last, sampleTimingEntryCount: 1, sampleTimingArray: &timing, sampleBufferOut: &again) == noErr,
+                  let again, video.append(again) else { return }
+            lastPTS = at
         }
 
         /// A writer that failed writes nothing more: the recording ends then, as when macOS ends it, rather than run on to
@@ -698,8 +800,11 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
 
         private func sound(_ sample: CMSampleBuffer, source: Int) {
             guard let mixer, writerWorks() else { return }   // sound starts with the first frame
-            if source == 0 { stats.systemBuffers += 1 } else { stats.micBuffers += 1 }
-            mixer.add(sample, source: source)
+            let peak = mixer.add(sample, source: source)
+            if source == 0 { stats.systemBuffers += 1 } else {
+                stats.micBuffers += 1
+                if micSound.take(peak, at: CMSampleBufferGetPresentationTimeStamp(sample).seconds) { onMicrophone?(false) }
+            }
             if let out = mixer.take() { pending.append(out) }
             drain()
         }
