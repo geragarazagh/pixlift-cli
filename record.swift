@@ -824,20 +824,29 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
             append(last, at: at)
         }
 
-        /// A quarter of a second back: a new frame carries the time it was drawn, and comes a moment later.
+        /// Asked every second. A quarter of a second back: a new frame carries the time it was drawn, and comes a moment later.
         private func keepFragments(_ now: CMTime) {
-            let at = now - CMTime(value: 1, timescale: 4)
-            guard let last = lastFrame, (at - lastPTS).seconds >= 4.75 else { return }
-            append(last, at: at)
-            if #available(macOS 27, *) { return }
-            // The encoder of macOS 13 gives a frame out only when some more have come (8 were enough in a test machine, 4 were
-            // not), so that one frame in five seconds closed no fragment: 32 of them, the same picture, 3 % of the size.
+            guard let last = lastFrame else { return }
+            let at = now - CMTime(value: 1, timescale: 4), step = CMTime(value: 1, timescale: 600)
+            if #available(macOS 27, *) {
+                if (at - lastPTS).seconds >= 4.75 { append(last, at: at) }
+                return
+            }
+            // The encoder of macOS 13 holds some thirty frames before it gives the first one out, so a screen where little moves (a
+            // blinking caret, one frame a second) closed no fragment at all: 36 such frames left nothing (2026-12-24, a test
+            // machine). Where five seconds brought fewer than 32, the last one is written 32 times more, 3 % of the size.
+            looks += 1
+            guard looks % 5 == 0 else { return }
+            let few = stats.framesWritten - framesSeen < 32
+            framesSeen = stats.framesWritten
+            guard few else { return }
             var waits = 100   // ms in all
-            for i in 1..<32 {
+            for i in 0..<32 {
                 while !video.isReadyForMoreMediaData, waits > 0 { usleep(1000); waits -= 1 }
-                append(last, at: at + CMTime(value: Int64(i), timescale: 600))
+                append(last, at: i == 0 ? max(at, lastPTS + step) : lastPTS + step)
             }
         }
+        private var looks = 0, framesSeen = 0
 
         /// A writer that failed writes nothing more: the recording ends then, as when macOS ends it, rather than run on to
         /// the person's stop with nothing behind it.
