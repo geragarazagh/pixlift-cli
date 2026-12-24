@@ -13,7 +13,7 @@
 //   font a line is as wide as its number of characters, in any other as the letters it holds.
 // - Scripts without small letters (Chinese, Japanese, Arabic, Hebrew and the like) are left as they were read.
 //
-// Foundation only: tested with no picture and no Vision (tests/main.swift, «paragraphs»).
+// Foundation only: it can be tested with no picture and no Vision (tests/main.swift, «rules»).
 
 import Foundation
 
@@ -92,14 +92,20 @@ func wraps(_ block: [TextRow], aspect: CGFloat) -> [Bool] {
 }
 
 /// The two halves of a wrapped line. A hyphen at the break goes with it («exam-» «ple»), except where the word is written
-/// with one: after a short first half («из-» «за», «re-» «use») or before a Russian particle («кто-» «нибудь»).
+/// with one: after a short first half («из-» «за», «re-» «use»), before a Russian particle («кто-» «нибудь»), or where the
+/// halves are words and the whole is none («well-» «known»; ocr.swift, `isWord`).
 func joined(_ a: String, _ b: String) -> String {
     guard a.hasSuffix("-") || a.hasSuffix("\u{2010}"), a.dropLast().last?.isLetter == true, startsSmall(b) else { return a + " " + b }
     let first = a.dropLast().reversed().prefix { $0.isLetter }.count
     let second = b.prefix { $0.isLetter }
     if first <= 3 || ["то", "либо", "нибудь", "таки"].contains(String(second)) { return a + b }
+    let half = String(a.dropLast().reversed().prefix { $0.isLetter }.reversed())
+    if let isWord, !isWord(half + second), isWord(half), isWord(String(second)) { return a + b }
     return a.dropLast() + b
 }
+
+/// macOS's spelling dictionaries, set by the app (ocr.swift); none in a test of the rule alone.
+nonisolated(unsafe) var isWord: ((String) -> Bool)?
 
 private let opening = "«“„\"'‘(["
 

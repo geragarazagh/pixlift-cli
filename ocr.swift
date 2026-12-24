@@ -447,6 +447,7 @@ func recognizeBest(_ image: CGImage, structure: Bool = true) async throws -> [St
     async let found = structure ? await layout(of: image) : nil
     let (a, b) = try await (bigLines, plainLines)
     let doc = await found, aspect = CGFloat(image.width) / CGFloat(image.height)
+    if structure { _ = spelling }
     func lines(_ rows: [TextRow]) -> [String] { structure ? unwrapped(rows, aspect: aspect) : rows.map(\.text) }
     if b.count > a.count && Double(alnum(b)) > Double(alnum(a)) * 1.15 {
         let pieces = split(b, by: doc, aspect: aspect)
@@ -928,6 +929,21 @@ func card(_ text: String, points: CGFloat, canvas: CGSize? = nil) -> CGImage {
     return rep.cgImage!
 }
 
+/// Gives paragraphs.swift macOS's spelling dictionaries: English, Russian, Ukrainian and the person's own languages. One word at a
+/// time, under a lock: Copy Text runs off the main thread, and on the command line the main thread waits for it.
+let spelling: Void = {
+    let checker = NSSpellChecker.shared, lock = NSLock()
+    let own = (["en", "ru", "uk"] + Locale.preferredLanguages.map { String($0.prefix { $0 != "-" }) })
+    let languages = Array(Set(own)).filter { l in checker.availableLanguages.contains { $0 == l || $0.hasPrefix(l + "_") } }
+    let cyrillic = Set(["ru", "uk", "be", "bg", "sr", "mk"])
+    isWord = { word in
+        lock.lock(); defer { lock.unlock() }
+        // A dictionary lets through whatever is not in its letters: to the English one every Russian word is right.
+        let own = word.unicodeScalars.contains { (0x0400...0x04FF).contains($0.value) }
+        return languages.contains { cyrillic.contains($0) == own && checker.checkSpelling(of: word, startingAt: 0, language: $0, wrap: false, inSpellDocumentWithTag: 0, wordCount: nil).length == 0 }
+    }
+}()
+
 func distance(_ a: [Character], _ b: [Character]) -> Int {
     if a.isEmpty || b.isEmpty { return max(a.count, b.count) }
     var p = Array(0...b.count)
@@ -1011,14 +1027,22 @@ actor Engine {
     }
 
     private func warmUpOnce() async {
+        // A macOS that reads the card its own way fails it with sound models too (27.3, 2026-12-22), and then every launch threw the
+        // models away and compiled them three times, with Copy Text waiting. Rebuilt in vain once, not again on this macOS.
+        let system = ProcessInfo.processInfo.operatingSystemVersionString, key = "selfTestFailedOn"
+        let inVain = UserDefaults.standard.string(forKey: key) == system
         for attempt in 1...3 {
             if let problem = await selfTest() {
+                if inVain { break }
                 failure = "Self-test failed (attempt \(attempt) of 3), model cache rebuilt.\n\(problem)"
                 try? FileManager.default.removeItem(at: modelCache())
             } else {
-                failure = nil; break
+                failure = nil
+                UserDefaults.standard.removeObject(forKey: key)
+                break
             }
         }
+        if failure != nil { UserDefaults.standard.set(system, forKey: key) }
         // The document reader compiles its own model on first use (tables and columns); now, not on the first copy.
         // Before macOS 26 there is none, and no card is drawn for it.
         if #available(macOS 26, *) { _ = await layout(of: card(cardTexts[0], points: 13)) }
