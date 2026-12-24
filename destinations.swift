@@ -127,11 +127,12 @@ struct Delivery {
 /// instead; if the Desktop refuses it too, the capture goes to the clipboard, whatever the Clipboard switch says, and
 /// the alert says where it went. A screenshot that is only copied goes as the picture and its file is deleted; a
 /// recording that is only copied stays a file in the clipboard folder (ClipboardFiles). Throws only when even that fails.
-/// `refused`: the picked folder's disk has already refused the file (MovieFile.bring), so it is not tried again.
+/// `refused`: the picked folder's disk has already refused the file (MovieFile.bring), so it is not tried again. `copying`
+/// false: something newer was copied while the file was on its way, and stays; the file is saved all the same.
 func deliverCapture(_ temp: URL, _ kind: Kind, date: Date, ext: String, settings: Destinations, desk: URL = desktop,
-                               clipboard: Clipboard, files: ClipboardFiles, refused: Error? = nil) throws -> Delivery {
+                               clipboard: Clipboard, files: ClipboardFiles, refused: Error? = nil, copying: Bool = true) throws -> Delivery {
     var out = Delivery()
-    let copy = settings.get(kind).clipboard
+    let copy = settings.get(kind).clipboard && copying
     let notSaved = kind == .shot ? L("The screenshot was not saved") : L("The recording was not saved")
     var failures: [String] = []
 
@@ -187,7 +188,7 @@ func deliverCapture(_ temp: URL, _ kind: Kind, date: Date, ext: String, settings
 // A recording set to Clipboard with «Save to: None» must still be a file: the clipboard carries a recording as its file
 // URL, and the app it is pasted into reads that file, maybe later (a long upload, a clipboard manager's history). It
 // lives in ~/Library/Caches/com.geragaraza.pixlift/Clipboard under the capture's own name, beside Vision's model, so
-// Pixlift's files stay in one removable place and `brew uninstall --zap` takes them. Not $TMPDIR: macOS deletes what
+// it is in one removable place that `brew uninstall --zap` takes. Not $TMPDIR: macOS deletes what
 // lies there unopened for three days, under a paste that may still come.
 // Cleaning: a file goes an hour after it was first seen off the clipboard (the clipboard's change count moved on since
 // Pixlift put it there). The hour covers a paste still being read when the clipboard moves on, so it runs from then and

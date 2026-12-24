@@ -269,7 +269,7 @@ enum Faults {
         let id = EventHotKeyID(signature: OSType(0x4B45_5931), id: UInt32(i + 1))
         failed[i] = RegisterEventHotKey(UInt32(shortcuts[i].key), UInt32(shortcuts[i].mods), id, GetApplicationEventTarget(), 0, &ref) != noErr
         hotKeys[i] = failed[i] ? nil : ref
-        // No window to say it in: a refused key goes to stderr; `pixlift-cli keys` shows it too.
+        // No window to say it in: `pixlift-cli status` and `keys` show it.
         if failed[i] { report("\(appName): \(actions[i].id)", "\(title(shortcuts[i])): \(L("This shortcut can’t be used"))", sound: false) }
         announceCancel(i)
     }

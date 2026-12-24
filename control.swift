@@ -62,13 +62,14 @@ enum RecordingIPC {
         }
     }
 
-    /// What macOS lets the running Pixlift do, and whether it is saving a recording: «screen=1 microphone=0 saving=0». A
+    /// What macOS lets the running Pixlift do, and whether it is saving a recording: «screen=1 microphone=? saving=0» (?: macOS
+    /// has not asked the person yet). A
     /// terminal's own permissions say nothing of it. Empty when it does not answer (an older one: «error»).
     static func access() -> [String: Bool] {
         var out: [String: Bool] = [:]
         for part in (ask("access") ?? "").split(separator: " ") {
             let kv = part.split(separator: "=")
-            if kv.count == 2 { out[String(kv[0])] = kv[1] == "1" }
+            if kv.count == 2, kv[1] != "?" { out[String(kv[0])] = kv[1] == "1" }
         }
         return out
     }
@@ -222,7 +223,8 @@ final class ControlServer: @unchecked Sendable {   // all socket and state field
         case "state":
             reply = active ? "recording\n" : "idle\n"
         case "access":
-            reply = "screen=\(CGPreflightScreenCaptureAccess() ? 1 : 0) microphone=\(AVCaptureDevice.authorizationStatus(for: .audio) == .authorized ? 1 : 0) saving=\(saving ? 1 : 0)\n"
+            let mic = AVCaptureDevice.authorizationStatus(for: .audio), asked = UserDefaults.standard.bool(forKey: "askedScreen")
+            reply = "screen=\(CGPreflightScreenCaptureAccess() ? "1" : asked ? "0" : "?") microphone=\(mic == .authorized ? "1" : mic == .notDetermined ? "?" : "0") saving=\(saving ? 1 : 0)\n"
         case "toggle", "start":
             if peerSignedByOurTeam(fd) { onCommand(cmd); reply = "ok\n" } else { reply = "denied\n" }
         case "stop":

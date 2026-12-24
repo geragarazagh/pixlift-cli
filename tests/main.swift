@@ -9,7 +9,7 @@ let args = CommandLine.arguments
 nonisolated(unsafe) var failures = 0
 // One defaults suite for every settings test, emptied before each use and deleted at the end: a suite per case left a
 // plist per case and run in ~/Library/Preferences (removePersistentDomain empties a domain, its file stays).
-let suite = "pixlift-tests-settings"
+let suite = "pixlift-tests-settings-\(getpid())"   // its own: groups run side by side read each other's
 func freshDefaults() -> UserDefaults {
     let d = UserDefaults(suiteName: suite)!
     d.removePersistentDomain(forName: suite)
@@ -383,14 +383,17 @@ case "rules":
     let halves = [("well-", "known fact", "well-known fact"), ("exam-", "ple of it", "example of it"), ("user-", "friendly", "user-friendly"),
                   ("бизнес-", "план готов", "бизнес-план готов"), ("север-", "ный ветер", "северный ветер"), ("из-", "за него", "из-за него")]
     for (a, b, want) in halves { let got = joined(a, b); check(got == want, "a hyphen at the break: \(got)") }
-    // A microphone switched off gives buffers of nothing; one behind a noise gate is quiet between sentences.
+    // A microphone switched off gives buffers of nothing; one behind a noise gate is quiet between sentences, and before them.
     var dead = SilenceWatch(), said = 0
-    for i in 0..<300 where dead.take(0, at: Double(i) / 10) { said += 1 }
+    for i in 0..<600 where dead.take(0, at: Double(i) / 10) { said += 1 }
     check(said == 1 && dead.silent, "a silent microphone is told once (\(said))")
     var gated = SilenceWatch(), wrong = 0
-    for i in 0..<600 where gated.take(i % 200 < 5 ? 0.2 : 0, at: Double(i) / 10) { wrong += 1 }
+    for i in 0..<1800 where gated.take(i > 200 && i % 200 < 5 ? 0.2 : 0, at: Double(i) / 10) { wrong += 1 }
     check(wrong == 0 && !gated.silent, "a noise gate is no silence")
-    check(gated.take(nil, at: 75) && !gated.take(nil, at: 76), "buffers that stop coming are told")
+    check(gated.take(nil, at: 192) && !gated.take(nil, at: 193), "buffers that stop coming are told")
+    var muted = SilenceWatch(), late3 = -1
+    for i in 0..<4000 where muted.take(i < 100 ? 0.2 : 0, at: Double(i) / 10) { late3 = i }
+    check(late3 == 1899, "muted in the middle: told after three minutes (\(late3))")
     // A call to macOS that never comes back is given up.
     let sem = DispatchSemaphore(value: 0), t0 = Date()
     nonisolated(unsafe) var gaveUp = false, late = 0
@@ -404,7 +407,10 @@ case "rules":
     // A movie nothing plays in: the small go, a large one is not thrown away for good (here: only told apart).
     let junk = FileManager.default.temporaryDirectory.appendingPathComponent("rules-\(getpid()).mov")
     FileManager.default.createFile(atPath: junk.path, contents: Data(count: 1000))
-    check(!MovieFile.dropUnreadable(junk) && !FileManager.default.fileExists(atPath: junk.path), "a movie of nothing goes")
+    check(MovieFile.dropUnreadable(junk) == nil && !FileManager.default.fileExists(atPath: junk.path), "a movie of nothing goes")
+    FileManager.default.createFile(atPath: junk.path, contents: Data(count: 2000))
+    check(MovieFile.dropUnreadable(junk, limit: 1000, trash: { _ in throw CocoaError(.fileWriteNoPermission) })?.contains(junk.path) == true && FileManager.default.fileExists(atPath: junk.path), "a large one no Trash takes stays, and is told")
+    try? FileManager.default.removeItem(at: junk)
     let fd = freshDefaults(), now = Date()
     Faults.add("old", "x", to: fd, now: now.addingTimeInterval(-8 * 86400)); for i in 0..<25 { Faults.add("n\(i)", "x", to: fd, now: now) }
     check(Faults.list(fd).count == 20 && Faults.list(fd).last?["title"] as? String == "n24", "a week of faults, twenty at most")

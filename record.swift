@@ -14,11 +14,11 @@
 // - H.264, not HEVC: what macOS itself writes, and every phone, browser and messenger plays it. High
 //   profile at about twice macOS's bit rate: same frames, fewer blocks in fast scrolling of small text.
 // - Frames come only when the screen changes (ScreenCaptureKit's idle frames are skipped), so a still
-//   screen costs almost nothing and the file has a variable frame rate, like macOS's own.
+//   screen costs little and the file has a variable frame rate, like macOS's own.
 // - A still screen gives no frames at all, and the writer closes a fragment only up to its last ones: of a minute of one slide
 //   with a voice over it a crash left nothing that plays (measured 2026-12-24). So a screen that stands still for five seconds
-//   has its last frame written again (Core.keepFragments): the same ten seconds then, for some 20 MB a minute of a page full of
-//   text at 3456 x 2234 (at one second 120 MB, no safer).
+//   has its last frame written again (Core.keepFragments): of 60 seconds 50 were there then, for some 20 MB a minute of a page
+//   full of text at 3456 x 2234 (every second: 120 MB, no safer).
 // - All three sources run on the host clock, so their timestamps place them on one time line.
 // - A microphone that is unplugged mid-recording (a headset switched off, a monitor's cable) is replaced by the one macOS
 //   uses from then on: the mixer takes any format, and the gap is silence. With none left the rest has the Mac's sound
@@ -143,12 +143,12 @@ enum MovieFile {
     }
 
     /// A movie in which nothing plays. A small one is a recording killed before its first fragment; a large one may still hold
-    /// what somebody can recover, and goes to the Trash. True when it went there.
-    static func dropUnreadable(_ url: URL, limit: Int = 1_000_000) -> Bool {
+    /// what somebody can recover, and goes to the Trash: where it is now, to be told.
+    static func dropUnreadable(_ url: URL, limit: Int = 1_000_000, trash: (URL) throws -> Void = { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) }) -> String? {
         let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
-        if size > limit, (try? FileManager.default.trashItem(at: url, resultingItemURL: nil)) != nil { return true }
-        try? FileManager.default.removeItem(at: url)
-        return false
+        guard size > limit else { try? FileManager.default.removeItem(at: url); return nil }
+        do { try trash(url) } catch { return L("Nothing in it can be played:") + " " + url.path }   // no Trash took it: it stays
+        return L("Nothing in it can be played; it is in the Trash:") + " " + url.lastPathComponent
     }
 
     /// Something plays in the file: a movie cut short (a failed writer, a crash) does up to its last fragment.
@@ -159,13 +159,14 @@ enum MovieFile {
     /// A recording bound for another disk is copied there off the main thread, under a hidden name in the folder it goes
     /// to, so that the move by its own name is instant: the move itself copied on the main thread, and a long recording
     /// froze the app for minutes. Nil when the folder is on the file's own disk; throws when the disk refuses the copy.
-    static func bring(_ file: URL, to folder: URL) async throws -> URL? {
+    /// `noted`: written down for the next launch (removeHalfCopy): a recording's; one note is kept, and a screenshot is small.
+    static func bring(_ file: URL, to folder: URL, noted: Bool = true) async throws -> URL? {
         try await Task.detached(priority: .userInitiated) {
             func disk(_ u: URL) -> NSObject? { (try? u.resourceValues(forKeys: [.volumeIdentifierKey]))?.volumeIdentifier as? NSObject }
             guard let from = disk(file), let to = disk(folder), !from.isEqual(to) else { return nil }
             let near = folder.appendingPathComponent("." + file.lastPathComponent)
             try? FileManager.default.removeItem(at: near)   // what an earlier try left there: the copy refuses a name that is taken
-            UserDefaults.standard.set(near.path, forKey: "halfCopy")
+            if noted { UserDefaults.standard.set(near.path, forKey: "halfCopy") }
             do { try FileManager.default.copyItem(at: file, to: near) } catch {
                 try? FileManager.default.removeItem(at: near)
                 throw error   // the note stays: with the disk gone the half copy may still be on it
@@ -363,7 +364,7 @@ struct RecordingStats: Sendable {
 }
 
 /// A call to macOS that may never come back, waited for so long and no longer: a recording that was starting or stopping stood
-/// so until Pixlift was killed, deaf to every key. `late` gets a result that comes after the time is up.
+/// so until Pixlift was killed, deaf to every key. Two minutes at the start, where macOS may be asking the person for the screen. `late` gets a result that comes after the time is up.
 func limited<T: Sendable>(_ seconds: Double, _ what: String, _ work: @escaping @Sendable () async throws -> T, late: (@Sendable (T) -> Void)? = nil) async throws -> T {
     try await withCheckedThrowingContinuation { (c: CheckedContinuation<T, Error>) in
         let once = Once()
@@ -379,21 +380,22 @@ func limited<T: Sendable>(_ seconds: Double, _ what: String, _ work: @escaping @
 }
 
 /// Whether a microphone gives sound: buffers come from one switched off, or one in a closed MacBook, too, with nothing in them.
-/// Said once, when ten seconds have passed without any.
+/// Said once: when no buffer has come for ten seconds, or only empty ones for thirty, or, once it has been heard, for three
+/// minutes (a noise gate gives perfect silence between two sentences, and before the first one).
 struct SilenceWatch {
-    static let patience = 10.0
-    private var heard = false, since: Double?, told = false
+    private var heard = false, sound: Double?, buffer: Double?, told = false
+    private var before = false
+    init(after last: SilenceWatch? = nil) { before = last.map { !$0.silent } ?? false }
     /// A buffer that came at `at` (seconds) with this loudest sample; nil asks only for the time gone by. True: say it now.
-    /// Once heard, only buffers that stop coming count: a noise gate gives perfect silence between two sentences.
     mutating func take(_ peak: Float?, at: Double) -> Bool {
-        if since == nil { since = at }
-        if let peak, heard || peak > 0.00001 { heard = true; since = at; return false }   // -100 dB: any live room is louder
-        guard !told, let since, at - since >= Self.patience else { return false }
+        if sound == nil { sound = at; buffer = at }
+        if let peak { buffer = at; if peak > 0.00001 { heard = true; sound = at } }   // -100 dB: any live room is louder
+        guard !told, let sound, let buffer, at - buffer >= 10 || at - sound >= (heard ? 180 : 30) else { return false }
         told = true
         return true
     }
     /// Not a sound in the whole recording.
-    var silent: Bool { !heard }
+    var silent: Bool { !heard && !before }
 }
 
 /// Off-main-thread handle to one screen recording. All AVFoundation / CoreMediaIO / AVAssetWriter
@@ -441,7 +443,7 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
     /// Returns `true` if macOS already stopped the stream while start was finishing.
     @discardableResult
     func start(display id: CGDirectDisplayID, portion: CGRect? = nil, maxFPS: Int = 60, microphoneID: String? = nil) async throws -> Bool {
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        nonisolated(unsafe) let content = try await limited(120, "list of displays") { try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true) }
         guard let display = content.displays.first(where: { $0.displayID == id }) ?? (portion == nil ? content.displays.first : nil) else {
             throw NSError(domain: "Pixlift", code: 1, userInfo: [NSLocalizedDescriptionKey: "No display to record"])
         }
@@ -478,7 +480,7 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
                 }
             }
             nonisolated(unsafe) let s = stream
-            try await limited(30, "start of the recording", { try await s.startCapture() }, late: { Task { try? await s.stopCapture() } })
+            try await limited(120, "start of the recording", { try await s.startCapture() }, late: { Task { try? await s.stopCapture() } })
         } catch {
             startError = error
         }
@@ -713,6 +715,7 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
                 session.commitConfiguration()
                 if !session.isRunning { session.startRunning() }
                 microphoneLost = false
+                micSound = SilenceWatch(after: micSound)   // another one: heard or not anew
                 return
             }
             guard tries > 1 else { onMicrophone?(true); return }
@@ -755,9 +758,18 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
                 mixer = Mixer(start: pts)
                 watch()
             }
-            guard pts > lastPTS else { return }   // older than the frame written again: the writer takes time forwards only
             lastFrame = sample
+            // Late, and older than the frame written again (keepFragments): the writer takes time forwards only, so it goes in a
+            // moment after that one. Dropped, it left the slide before it in the recording for as long as the screen stood still.
+            guard pts > lastPTS else { append(sample, at: lastPTS + CMTime(value: 1, timescale: 600)); return }
             if video.isReadyForMoreMediaData, video.append(sample) { stats.framesWritten += 1; lastPTS = pts }
+        }
+
+        private func append(_ frame: CMSampleBuffer, at time: CMTime) {
+            var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: time, decodeTimeStamp: .invalid), again: CMSampleBuffer?
+            guard video.isReadyForMoreMediaData, CMSampleBufferCreateCopyWithNewTiming(allocator: nil, sampleBuffer: frame, sampleTimingEntryCount: 1, sampleTimingArray: &timing, sampleBufferOut: &again) == noErr,
+                  let again, video.append(again) else { return }
+            lastPTS = time
         }
 
         /// Every second, on `queue`: the last frame again when the screen stands still, and the microphone's silence.
@@ -779,11 +791,7 @@ final class Recorder: @unchecked Sendable {   // all mutable state (core, lastSt
         /// A quarter of a second back: a new frame carries the time it was drawn, and comes a moment later.
         private func keepFragments(_ now: CMTime) {
             let at = now - CMTime(value: 1, timescale: 4)
-            guard let last = lastFrame, (at - lastPTS).seconds >= 4.75, video.isReadyForMoreMediaData else { return }
-            var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: at, decodeTimeStamp: .invalid), again: CMSampleBuffer?
-            guard CMSampleBufferCreateCopyWithNewTiming(allocator: nil, sampleBuffer: last, sampleTimingEntryCount: 1, sampleTimingArray: &timing, sampleBufferOut: &again) == noErr,
-                  let again, video.append(again) else { return }
-            lastPTS = at
+            if let last = lastFrame, (at - lastPTS).seconds >= 4.75 { append(last, at: at) }
         }
 
         /// A writer that failed writes nothing more: the recording ends then, as when macOS ends it, rather than run on to
