@@ -85,7 +85,7 @@ extension URLSessionConfiguration {
     private func reply(_ message: String, _ state: String, version: String? = nil) {
         guard asked else { return }
         let ids = askedIDs
-        if state != "progress" && state != "installing" { asked = false; askedIDs = [] }
+        if state != "progress" { asked = false; askedIDs = [] }
         for id in ids {
             var info: [String: String] = ["message": message, "state": state, "id": id]
             if let version { info["version"] = version }
